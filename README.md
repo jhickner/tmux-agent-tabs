@@ -13,7 +13,7 @@ unread `●` so you can jump straight to it.
 
 ```
   ⠙ my-project   ● other-tab   ? needs-you   plain-shell
-                                          ✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 16d
+                                        ✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 3d20h
 ```
 
 ## Install (TPM)
@@ -144,13 +144,13 @@ with its percent and reset countdown, for each provider that currently has an
 open session:
 
 ```
-✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 16d
+✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 3d20h
 ```
 
 | Provider | Shown when | Metric | Auth |
 |----------|------------|--------|------|
 | Claude | live pid in `~/.claude/sessions/` | 5-hour window (same as Claude `/usage`) | Keychain `Claude Code-credentials` (or `~/.claude/.credentials.json`) |
-| Grok | live pid in `~/.grok/active_sessions.json` | monthly credits (`used` / `monthlyLimit`) | `~/.grok/auth.json` OIDC token |
+| Grok | live pid in `~/.grok/active_sessions.json` | weekly credits pool (`creditUsagePercent`) | `~/.grok/auth.json` OIDC token |
 
 If only one agent is open, only that label appears. Free / API-key Claude auth
 hides Claude; missing Grok login hides Grok.

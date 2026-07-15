@@ -5,7 +5,7 @@
 # Prints each provider as its mark, then percent + reset countdown, for every
 # provider that currently has an open session:
 #
-#     ✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 16d
+#     ✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 3d20h
 #
 # Only Claude usage is shown when a Claude Code session is open; only Grok when
 # a Grok Build session is open. No progress bar — just the mark, percent, and
