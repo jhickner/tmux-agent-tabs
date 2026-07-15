@@ -12,6 +12,10 @@ unread `●` so you can jump straight to it.
                                     claude: 73% ⟳1h42m  grok: 2% ⟳16d
 ```
 
+![agent-tabs demo](demo/demo.gif)
+
+Live Claude / pi / Grok tabs: spinner while working, `●` when a background tab finishes, `?` when Grok is waiting on a question. Re-record with `demo/record.sh` (needs [VHS](https://github.com/charmbracelet/vhs), plus the three agents on `PATH`).
+
 ## Install (TPM)
 
 Add to your tmux config (`~/.config/tmux/tmux.conf` or `~/.tmux.conf`):
@@ -46,6 +50,21 @@ Reload (`prefix + I` to install, then reload the config). The plugin sets
 | `@agent_tabs_color_needs_permission` | `#c94922` | `?` marker color. |
 | `@agent_tabs_color_errored` | `#c94922` | `e` marker color. |
 | `@agent_tabs_color_unread` | `#ac9739` | Unread `●` marker color. |
+| `@agent_tabs_dir` | (state dir) | Where the once-a-second status cache, lock and bell list live. |
+
+**Set `@agent_tabs_dir` if your tmux config tree is cloud-synced.** The status
+cache is rewritten every second and lives next to your tmux config by default. If
+`~/.config` is a symlink into iCloud/Dropbox/Syncthing — a common dotfiles
+layout — every tick becomes a sync round, which on macOS cost ~10% of a core in
+`fileproviderd` and ~6% in `bird`, continuously:
+
+```tmux
+set -g @agent_tabs_dir '~/.agent-tabs'
+```
+
+Any non-synced path works. Avoid `$TMPDIR` on macOS: `dirhelper` reaps files
+untouched for 3 days, and the refresher's lock is written once at claim, so a
+session older than that would lose a live lock.
 
 Color values are anything tmux accepts in `#[fg=...]` (`#rrggbb`, `colour114`,
 `red`, …). Env vars also work (and win if both are set):

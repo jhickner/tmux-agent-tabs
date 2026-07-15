@@ -33,13 +33,23 @@
 #   set -g @agent_tabs_color_needs_permission '#c94922'
 #   set -g @agent_tabs_color_errored          '#c94922'
 #   set -g @agent_tabs_color_unread           '#ac9739'
+#
+# Runtime dir for the once-a-second status cache (default: the state dir under
+# your tmux config). Move it if that tree is cloud-synced — a ~/.config that
+# symlinks into iCloud/Dropbox turns each tick into a sync round:
+#   set -g @agent_tabs_dir '~/.agent-tabs'
 
 CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)"
+# shellcheck source=scripts/paths.sh
+. "$CURRENT_DIR/scripts/paths.sh"
+# Prefer agent_tabs_tmux so AGENT_TABS_TMUX_L (demo socket) is honored and we
+# never accidentally reconfigure the user's default server from a run-shell.
+t() { agent_tabs_tmux "$@"; }
 
-# The #() shell calls the placeholders expand to. #{window_id} inside the
-# tab-icon call is left for tmux to expand per-window at render time.
-tab_icon="#($CURRENT_DIR/scripts/tab-icon #{window_id})"
-usage="#($CURRENT_DIR/scripts/usage)"
+# Plain user options, not #() calls: a #() here is re-forked per window on every
+# status redraw. Both are written once a second by scripts/tab-icon --refresh.
+tab_icon="#{@agent_tab_icon}"
+usage="#{@agent_usage}"
 
 # --- placeholder interpolation (idiomatic TPM; cf. tmux-cpu) -----------------
 # For each option, replace every placeholder with its #() call and write it
@@ -50,36 +60,66 @@ replacements=("$tab_icon" "$usage")
 
 interpolate_option() {
     local opt="$1" orig value i
-    orig="$(tmux show-option -gqv "$opt")"
+    orig="$(t show-option -gqv "$opt")"
     value="$orig"
     for ((i = 0; i < ${#placeholders[@]}; i++)); do
         value="${value//${placeholders[i]}/${replacements[i]}}"
     done
     # Only write back when a placeholder was actually present, so an option the
     # user never opted into is left completely untouched.
-    [ "$value" != "$orig" ] && tmux set-option -gq "$opt" "$value"
+    [ "$value" != "$orig" ] && t set-option -gq "$opt" "$value"
 }
 
 for opt in status-left status-right \
-           window-status-format window-status-current-format; do
+           window-status-format window-status-current-format status-format[0] status-format[1]; do
     interpolate_option "$opt"
 done
 
 # --- refresh cadence ---------------------------------------------------------
-if [ "$(tmux show-option -gqv @agent_tabs_status_interval)" != "off" ]; then
-    tmux set-option -g status-interval 1
+if [ "$(t show-option -gqv @agent_tabs_status_interval)" != "off" ]; then
+    t set-option -g status-interval 1
 fi
+
+# --- runtime dir -------------------------------------------------------------
+# Exported into the tmux environment so scripts read it without a round-trip and
+# spawned refreshers inherit it.
+runtime_dir="$(t show-option -gqv @agent_tabs_dir)"
+if [ -n "$runtime_dir" ]; then
+    runtime_dir="${runtime_dir/#\~/$HOME}"          # tmux does not expand ~
+    t set-environment -g AGENT_TABS_RUNTIME_DIR "$runtime_dir"
+    export AGENT_TABS_RUNTIME_DIR="$runtime_dir"
+    mkdir -p "$runtime_dir" 2>/dev/null
+else
+    t set-environment -gu AGENT_TABS_RUNTIME_DIR 2>/dev/null
+fi
+
+# --- refreshers (one per session) --------------------------------------------
+# No reader forks at render time now, so nothing lazily spawns these. Spawns are
+# singleton-guarded per session_id, so re-sourcing this file can't stack loops.
+start_refresher() {
+    ( "$CURRENT_DIR/scripts/tab-icon" --refresh "$1" >/dev/null 2>&1 </dev/null & )
+}
+while read -r sid; do
+    [ -n "$sid" ] && start_refresher "$sid"
+done < <(t list-sessions -F '#{session_id}' 2>/dev/null)
+
+# client-attached is the self-heal path if a refresher ever dies. High hook index
+# so we don't clobber the user's own hooks.
+t set-hook -g session-created[99] \
+    "run-shell -b \"$CURRENT_DIR/scripts/tab-icon --refresh '#{session_id}'\""
+t set-hook -g client-attached[99] \
+    "run-shell -b \"$CURRENT_DIR/scripts/tab-icon --refresh '#{session_id}'\""
 
 # --- next-attention key ------------------------------------------------------
 # Bind a key to next-dot, resolved to this checkout so no path is needed.
 # Default M-a (no prefix); override the key with @agent_tabs_next_key ('off' to
 # disable), or require the prefix with @agent_tabs_next_prefix 'on'.
-next_key="$(tmux show-option -gqv @agent_tabs_next_key)"
+next_key="$(t show-option -gqv @agent_tabs_next_key)"
 [ -n "$next_key" ] || next_key='M-a'
 if [ "$next_key" != "off" ]; then
-    if [ "$(tmux show-option -gqv @agent_tabs_next_prefix)" = "on" ]; then
-        tmux bind-key    "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot"
+    if [ "$(t show-option -gqv @agent_tabs_next_prefix)" = "on" ]; then
+        t bind-key    "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot"
     else
-        tmux bind-key -n "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot"
+        t bind-key -n "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot"
     fi
 fi

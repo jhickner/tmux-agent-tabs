@@ -9,7 +9,7 @@
 #
 # Only Claude usage is shown when a Claude Code session is open; only Grok when
 # a Grok Build session is open. No progress bar — just the label, percent, and
-# countdown (5-hour window for Claude, monthly billing period for Grok).
+# countdown (5-hour window for Claude, weekly credits pool for Grok).
 #
 # Wire it into status-right (see README). tmux reruns status-right every
 # status-interval (1s), so this script must be cheap: it RENDERS from caches
@@ -46,31 +46,36 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
 . "$SCRIPT_DIR/paths.sh"
 
 dir="$(agent_tabs_state_dir)"
+rundir="$(agent_tabs_runtime_dir)"   # caches/locks: never the config tree, see paths.sh
 claude_sessions="$(agent_tabs_claude_sessions)"
-tabcache="$dir/tabicons.cache"    # tab-icon script's cache; reused as a work signal
+# tab-icon's per-tmux-session cache; reused as a work signal for this client.
+# AGENT_TABS_SID is set by the refresher; without it we ask tmux (a spawn).
+tabcache="$(agent_tabs_cache_file "${AGENT_TABS_SID:-}" 2>/dev/null)" || tabcache=
 now=$(date +%s)
 
-mkdir -p "$dir" 2>/dev/null
+mkdir -p "$dir" "$rundir" 2>/dev/null
 
 # Color by how close to the cap we are (accent <50, yellow <80, red ≥80).
 pct_color() { local p=$1; if ((p>=80)); then printf 167; elif ((p>=50)); then printf 179; else printf 114; fi; }
 
-# Is any agent session working right now? tabicons.cache: "window<TAB>status<TAB>unread".
-# Absent cache ⇒ not working, so we never poll blind.
+# Is any agent working in this tmux session right now?
+# Cache lines: "window<TAB>status<TAB>unread". Absent cache ⇒ not working, so we
+# never poll blind.
 any_working() {
-    [ -f "$tabcache" ] || return 1
+    [ -n "$tabcache" ] && [ -f "$tabcache" ] || return 1
     awk -F'\t' '$2=="working"{f=1} END{exit f?0:1}' "$tabcache" 2>/dev/null
 }
 
 # Open Claude Code session: a registry entry whose pid is still alive.
+# One awk across the registry, not a sed|head per file — this runs every tick.
 claude_open() {
-    local f pid
+    local pid
     [ -d "$claude_sessions" ] || return 1
-    for f in "$claude_sessions"/*.json; do
-        [ -f "$f" ] || continue
-        pid=$(sed -n 's/.*"pid"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
+    while read -r pid; do
         [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
-    done
+    done < <(awk 'match($0, /"pid"[ ]*:[ ]*[0-9]+/) {
+                     v=substr($0,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); print v
+                  }' "$claude_sessions"/*.json 2>/dev/null)
     return 1
 }
 
@@ -176,16 +181,19 @@ fetch_claude() {
           printf \"%s %s\", (p==\"\"?\"-1\":p), (r==\"\"?\"0\":r) }")
 }
 
-# ---- Grok fetch: monthly credits via cli-chat-proxy billing -----------------
+# ---- Grok fetch: weekly credits via cli-chat-proxy billing -----------------
 # Sets: got (pct or -1), resets_epoch, subbed, fetched.
+# ?format=credits returns the shared weekly SuperGrok-style pool (percent +
+# period end). Prefer GrokBuild productUsage when present; fall back to
+# creditUsagePercent. Reset time is billingPeriodEnd (same as currentPeriod.end).
 fetch_grok() {
     got=-1
     fetched=0
     local auth token expires cfg resp
     if [ "$PLACEHOLDER" = 1 ]; then
         got=$(awk -v t="$now" 'BEGIN{ p=int(20+15*sin(t/400.0)); print p }')
-        # synthetic month-ish boundary (~30d from a 5h phase for variety)
-        resets_epoch=$(( now + (2592000 - now % 2592000) ))
+        # synthetic week boundary (~7d)
+        resets_epoch=$(( now + (604800 - now % 604800) ))
         subbed=1
         return
     fi
@@ -230,31 +238,36 @@ fetch_grok() {
     cfg=$(mktemp "${TMPDIR:-/tmp}/gusage-XXXXXX")
     chmod 600 "$cfg"
     {
-        printf 'url = "https://cli-chat-proxy.grok.com/v1/billing"\n'
+        printf 'url = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"\n'
         printf 'header = "Authorization: Bearer %s"\n' "$token"
         printf 'header = "Accept: application/json"\n'
     } > "$cfg"
     resp=$(curl -sS --max-time 10 -K "$cfg" 2>/dev/null)
     rm -f "$cfg"
-    # used.val / monthlyLimit.val → percent; billingPeriodEnd → resets_epoch.
+    # creditUsagePercent (or GrokBuild usagePercent) → pct; billingPeriodEnd → resets.
     # Field order in JSON varies; match each by name on a flattened line.
     read -r got resets_epoch _rest < <(printf '%s' "$resp" | tr '\n' ' ' | awk "
         $iso_to_epoch_awk
         {
-          s=\$0; used=\"\"; lim=\"\"; r=0;
-          if (match(s, /\"monthlyLimit\"[ ]*:[ ]*\{[ ]*\"val\"[ ]*:[ ]*[0-9.]+/)) {
-            v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,\"\",v); lim=v;
+          s=\$0; p=\"\"; r=0;
+          # Prefer GrokBuild product slice when present (status bar is Build-focused).
+          if (match(s, /\"product\"[ ]*:[ ]*\"GrokBuild\"[ ]*,[ ]*\"usagePercent\"[ ]*:[ ]*[0-9.]+/)) {
+            v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,\"\",v); p=v;
+          } else if (match(s, /\"usagePercent\"[ ]*:[ ]*[0-9.]+[ ]*,[ ]*\"product\"[ ]*:[ ]*\"GrokBuild\"/)) {
+            v=substr(s,RSTART,RLENGTH); sub(/\"usagePercent\"[ ]*:[ ]*/,\"\",v); sub(/[ ]*,.*/,\"\",v); p=v;
           }
-          if (match(s, /\"used\"[ ]*:[ ]*\{[ ]*\"val\"[ ]*:[ ]*[0-9.]+/)) {
-            v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,\"\",v); used=v;
+          if (p==\"\" && match(s, /\"creditUsagePercent\"[ ]*:[ ]*[0-9.]+/)) {
+            v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,\"\",v); p=v;
           }
           if (match(s, /\"billingPeriodEnd\"[ ]*:[ ]*\"[^\"]*\"/)) {
             v=substr(s,RSTART,RLENGTH); sub(/.*\"billingPeriodEnd\"[ ]*:[ ]*\"/,\"\",v); sub(/\".*/,\"\",v); r=iso(v);
+          } else if (match(s, /\"end\"[ ]*:[ ]*\"[^\"]*\"/)) {
+            # currentPeriod.end fallback if billingPeriodEnd absent
+            v=substr(s,RSTART,RLENGTH); sub(/.*\"end\"[ ]*:[ ]*\"/,\"\",v); sub(/\".*/,\"\",v); r=iso(v);
           }
-          if (lim==\"\" || lim+0<=0 || used==\"\") { printf \"-1 %s\", (r==\"\"?\"0\":r); next }
-          p=int((used+0)*100.0/(lim+0)+0.5);
-          if(p<0)p=0; if(p>100)p=100;
-          printf \"%s %s\", p, (r==\"\"?\"0\":r)
+          if (p==\"\") { printf \"-1 %s\", (r==\"\"?\"0\":r); next }
+          pi=int(p+0.5); if(pi<0)pi=0; if(pi>100)pi=100;
+          printf \"%s %s\", pi, (r==\"\"?\"0\":r)
         }")
 }
 
@@ -288,7 +301,7 @@ refresh_provider() {
                     resets_epoch=$(( now + (18000 - now % 18000) ))
                 else
                     pct=$(awk -v t="$now" 'BEGIN{ p=int(20+15*sin(t/400.0)); print p }')
-                    resets_epoch=$(( now + (2592000 - now % 2592000) ))
+                    resets_epoch=$(( now + (604800 - now % 604800) ))
                 fi
                 has_data=1
                 subbed=1
@@ -342,10 +355,10 @@ render_segment() {
 }
 
 # ---- main -------------------------------------------------------------------
-claude_cache="$dir/usage.cache"
-claude_lock="$dir/usage.lock"
-grok_cache="$dir/grok-usage.cache"
-grok_lock="$dir/grok-usage.lock"
+claude_cache="$rundir/usage.cache"
+claude_lock="$rundir/usage.lock"
+grok_cache="$rundir/grok-usage.cache"
+grok_lock="$rundir/grok-usage.lock"
 
 have_claude=0
 have_grok=0

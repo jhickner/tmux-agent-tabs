@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# tab-icon <window_id>          (reader — one per tmux window)
-# tab-icon --refresh            (builder — one shared background loop)
+# tab-icon <window_id> [session_id] (reader — one per tmux window)
+# tab-icon --refresh <session_id>   (builder — one per tmux session)
 #
 # tmux status hook: prints the status marker for an agent session window as
 # "<icon> ", or nothing at all for a window that holds no session — so
@@ -18,26 +18,33 @@
 #   ●      finished since you last looked at that tab ("unread" dot)
 #   (none) finished-and-seen / not a session  -> tab left alone
 #
-# Color carries through #{window_name}; user's #[default] caps it.
+# Marker style is closed after the glyph (#[default]); window name uses the
+# normal window-status style. bg=default keeps markers from painting a block.
 #
 # Architecture — why a background refresher.
-# Every expensive input the status join needs (ps, `tmux list-panes -a`,
-# `tmux list-windows -a`, the session/state/agent json) is GLOBAL: identical for
-# every window, so it should be computed once a second, not once per tab. tmux,
-# though, re-runs this script once per window each status-interval (~18 procs a
-# second here). The old design coordinated those N callers with a per-tick file
-# lock — elect one builder, the rest read the cache — but that election is
-# fragile: under load a rebuild outran the lock's staleness guard, callers stole
-# the lock from a live build and started concurrent ones, each hammering
-# single-threaded tmux until ~100 scripts were stacked against 18 windows.
+# Every expensive input the status join needs (ps, session-scoped
+# `tmux list-panes` / `list-windows`, the session/state/agent json) is shared
+# across every window *in a given tmux session*, so it should be computed once
+# a second per session, not once per tab. tmux, though, re-runs this script once
+# per window each status-interval (~18 procs a second here). The old design
+# coordinated those N callers with a per-tick file lock — elect one builder, the
+# rest read the cache — but that election is fragile: under load a rebuild
+# outran the lock's staleness guard, callers stole the lock from a live build
+# and started concurrent ones, each hammering single-threaded tmux until ~100
+# scripts were stacked against 18 windows.
 #
-# So the build is decoupled from the read. A single long-lived `--refresh`
-# process owns the cache (rebuild, sleep 1, repeat); every per-window invocation
-# is a pure reader that looks up its line and, as a cheap side check, respawns
-# the refresher if it has died. The heavy work now happens exactly once a second
-# regardless of tab count, with no lock race and no herd possible by
-# construction. The refresher is spawned on demand (no launchd/init needed) and
-# reaps itself a few seconds after the tmux server goes away.
+# So the build is decoupled from the read. A single long-lived
+# `--refresh <session_id>` process owns that session's cache (rebuild, sleep 1,
+# repeat); every per-window invocation is a pure reader that looks up its line
+# and, as a cheap side check, respawns the refresher if it has died. The heavy
+# work now happens exactly once a second per live tmux session regardless of tab
+# count, with no lock race and no herd possible by construction. The refresher
+# is spawned on demand (no launchd/init needed) and reaps itself a few seconds
+# after its pinned session disappears.
+#
+# Pane/window listing is session-scoped (not `list-*-a`): only agents whose
+# panes live in this tmux session light that session's tabs. Agent discovery
+# (Claude registry, Grok roster, pi state, ps) stays process-global.
 #
 # The unread dot needs memory the spinner doesn't: it fires when a window goes
 # working->finished while you're NOT on it, and clears when you next visit it
@@ -66,26 +73,108 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
 # shellcheck source=paths.sh
 . "$SCRIPT_DIR/paths.sh"
 
-dir="$(agent_tabs_state_dir)"
+dir="$(agent_tabs_state_dir)"        # agent-written inputs: state/, agents/
+rundir="$(agent_tabs_runtime_dir)"   # our caches and locks
 claude_sessions="$(agent_tabs_claude_sessions)"
-mkdir -p "$dir" 2>/dev/null
-cache="$dir/tabicons.cache"
-bells="$dir/tabicons.bells"
-# Singleton guard for the background refresher: an atomically-created dir holding
-# the live refresher's pid. Doubles as the reader's "is a refresher running?"
-# signal (read the pid, kill -0 it) — a long-lived check, not a per-tick race.
-reflock="$dir/tabicons.refresher"
+mkdir -p "$dir" "$rundir" 2>/dev/null
+
+# Any frame count works; phase is now%<frames>.
+SPINNER="${TABICON_SPINNER:-claude}"
+
+# Env wins over the @option. One display-message for all four rather than a
+# show-option each; an unset @option expands empty, so the defaults hold.
+resolve_colors() {
+    local v c_w c_p c_e c_u
+    v=$(agent_tabs_tmux display-message -p -t "$1" \
+        '#{@agent_tabs_color_working}|#{@agent_tabs_color_needs_permission}|#{@agent_tabs_color_errored}|#{@agent_tabs_color_unread}' 2>/dev/null)
+    IFS='|' read -r c_w c_p c_e c_u <<<"$v"
+    COLOR_WORKING="${TABICON_COLOR_WORKING:-${c_w:-#3d8fd1}}"
+    COLOR_PERMISSION="${TABICON_COLOR_NEEDS_PERMISSION:-${c_p:-#c94922}}"
+    COLOR_ERRORED="${TABICON_COLOR_ERRORED:-${c_e:-#c94922}}"
+    COLOR_UNREAD="${TABICON_COLOR_UNREAD:-${c_u:-#ac9739}}"
+}
+
+# emit_json <prefix> <files...> — one prefixed line per file, newlines squashed
+# so multi-line JSON still parses. One awk pass rather than a cat per file.
+emit_json() {
+    local pfx=$1; shift
+    [ -e "$1" ] || return 0          # unmatched glob stays literal
+    awk -v pfx="$pfx" '
+        FNR==1 { if (started) printf "\n"; printf "%s ", pfx; started=1 }
+        { printf "%s", $0 }
+        END { if (started) printf "\n" }
+    ' "$@" 2>/dev/null
+}
+
+# render_icon <status> <unread> <now> — sets ICON, empty for a bare tab.
+# printf -v, not stdout: $(...) here would fork a subshell per window per tick.
+#
+# Close the style after the glyph (#[default]) so only the marker is tinted,
+# not the whole #{window_name}. bg=default avoids a filled block on transparent
+# status bars.
+render_icon() {
+    local st=$1 un=$2 now=$3 frames g=
+    ICON=
+    case "$st" in
+        working)
+            case "$SPINNER" in
+                braille)    frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) ;;
+                quad)       frames=(▘ ▝ ▗ ▖) ;;       # single corner block orbiting clockwise
+                quad-heavy) frames=(▟ ▙ ▛ ▜) ;;       # full block with the empty corner orbiting clockwise
+                ascii)      frames=('|' '/' '-' '\') ;;   # classic teletype spinner
+                *)          frames=(· ✻ ✽ ✶ ✳ ✢) ;;   # claude: Claude Code's spinner
+            esac
+            g="${frames[$(( now % ${#frames[@]} ))]}"
+            printf -v ICON '#[fg=%s,bg=default]%s#[default] ' "$COLOR_WORKING" "$g" ;;
+        needs-permission)
+            printf -v ICON '#[fg=%s,bg=default]?#[default] ' "$COLOR_PERMISSION" ;;
+        errored)
+            printf -v ICON '#[fg=%s,bg=default]e#[default] ' "$COLOR_ERRORED" ;;
+        finished)
+            # went idle since you last looked
+            [ "$un" = 1 ] && printf -v ICON '#[fg=%s,bg=default]●#[default] ' "$COLOR_UNREAD" ;;
+        *)  : ;;   # finished-and-seen / no session: leave the tab bare (default color)
+    esac
+}
 
 # ---------------------------------------------------------------------------
-# Refresher mode: the one process that rebuilds the cache once a second.
+# Refresher mode: one process per tmux session rebuilds that session's cache
+# once a second and pushes each window's marker into the per-window user option
+# @agent_tab_icon. Pinned by session_id at spawn so a detached client doesn't
+# rebind the loop to a different session.
+#
+# User options, not #(): a #() in window-status-format is re-forked per window on
+# every status redraw, so render cost scales with tab count. The refresher
+# already knows every window's status, so it writes the answer where tmux reads
+# it for free.
 # ---------------------------------------------------------------------------
 if [ "$1" = "--refresh" ]; then
+    tmux_sid="$2"
+    [ -n "$tmux_sid" ] || exit 0
+    cache="$(agent_tabs_cache_file "$tmux_sid")" || exit 0
+    bells="$(agent_tabs_bells_file "$tmux_sid")" || exit 0
+    # Singleton guard for this session's refresher: an atomically-created dir
+    # holding the live refresher's pid. Doubles as the reader's "is a refresher
+    # running?" signal (read the pid, kill -0 it) — a long-lived check, not a
+    # per-tick race.
+    reflock="$(agent_tabs_refresher_lock "$tmux_sid")" || exit 0
+
     # Claim singleton ownership. mkdir is atomic, so at most one refresher wins
     # even if a cold start had every tab spawn one at once (the losers exit).
     # If the lock is already held, defer to a *live* owner and reclaim only a
     # lock whose pid is dead — never steal from a running refresher.
+    #
+    # The pid write is not part of the atomic claim, so a loser can read the pid
+    # file in the gap after the winner's mkdir and see nothing. An empty pid file
+    # means "wait and re-read", never "steal" — treating it as a dead owner let
+    # losers delete a live lock, and the refreshers then multiplied without bound.
     if ! mkdir "$reflock" 2>/dev/null; then
-        read -r other 2>/dev/null < "$reflock/pid"
+        other=
+        for _ in 1 2 3 4 5 6 7 8 9 10; do          # ~1s grace: cover the write gap
+            read -r other 2>/dev/null < "$reflock/pid"
+            [ -n "$other" ] && break
+            sleep 0.1
+        done
         if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then exit 0; fi
         rm -f "$reflock/pid" 2>/dev/null; rmdir "$reflock" 2>/dev/null
         mkdir "$reflock" 2>/dev/null || exit 0        # lost the reclaim race
@@ -105,11 +194,11 @@ if [ "$1" = "--refresh" ]; then
 
     fail=0
     while :; do
-        # Reap ourselves a few seconds after tmux goes away (logout / server
-        # kill), so an on-demand refresher doesn't linger forever. A live server
-        # with zero windows still succeeds here, so this trips only when the
-        # server is actually gone; a transient hiccup needs 5 in a row to exit.
-        if tmux list-panes -a >/dev/null 2>&1; then fail=0
+        # Reap ourselves a few seconds after our pinned session is gone (killed
+        # session / server exit), so an on-demand refresher doesn't linger.
+        # A live session with zero panes is rare but still succeeds here; a
+        # transient hiccup needs 5 in a row to exit.
+        if agent_tabs_tmux list-panes -s -t "$tmux_sid" >/dev/null 2>&1; then fail=0
         else fail=$((fail + 1)); [ "$fail" -ge 5 ] && exit 0; fi
 
         now=$(date +%s)
@@ -122,13 +211,14 @@ if [ "$1" = "--refresh" ]; then
             echo "$now"
             {
                 ps -eo pid=,ppid= | sed 's/^/P /'
-                tmux list-panes -a -F 'W #{pane_pid} #{window_id}'
-                # printf per file: the JSON has no trailing newline, so a plain
-                # cat/sed would mash every session onto one line.
-                for f in "$claude_sessions"/*.json; do [ -f "$f" ] && printf 'R %s\n' "$(cat "$f")"; done
-                for f in "$dir"/state/*.json;        do [ -f "$f" ] && printf 'S %s\n' "$(cat "$f")"; done
+                # Session-scoped: only panes in this tmux session can anchor a tab.
+                agent_tabs_tmux list-panes -s -t "$tmux_sid" -F 'W #{pane_pid} #{window_id}'
+                # One record line per file; see emit_json for why this is not a
+                # cat per file.
+                emit_json R "$claude_sessions"/*.json
+                emit_json S "$dir"/state/*.json
                 # Other-agent (pi) self-contained state: pid + display status.
-                for f in "$dir"/agents/*.json;       do [ -f "$f" ] && printf 'G %s\n' "$(cat "$f")"; done
+                emit_json G "$dir"/agents/*.json
                 # Grok Build: roster from active_sessions.json; status from the
                 # session's events.jsonl (grep the four edge types, then awk).
                 # Soft-skip without jq so Claude/pi keep working on hosts that
@@ -211,9 +301,9 @@ if [ "$1" = "--refresh" ]; then
                 fi
                 # Prior cache (minus its timestamp line) = last tick's status per
                 # window, for spotting a working->idle transition. Plus which
-                # windows you're looking at (active in an attached client).
+                # windows you're looking at (active in this session when attached).
                 [ -f "$cache" ] && sed '1d; s/^/C /' "$cache"
-                tmux list-windows -a -F 'A #{window_id} #{window_active} #{session_attached}'
+                agent_tabs_tmux list-windows -t "$tmux_sid" -F 'A #{window_id} #{window_active} #{session_attached}'
             } | awk -v now_ms="${now}000" -v bells="$bells" '
                 function str(s, key,   v){ if(match(s, "\"" key "\"[ ]*:[ ]*\"[^\"]*\"")){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*"/,"",v); sub(/"$/,"",v); return v } return "" }
                 function num(s, key,   v){ if(match(s, "\"" key "\"[ ]*:[ ]*-?[0-9.]+")){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); return v } return "" }
@@ -251,8 +341,10 @@ if [ "$1" = "--refresh" ]; then
                        nc=0; STALE=86400000 }   # STALE: 24h in ms, matches monitor.c
                 $1=="P"{ parent[$2]=$3; next }
                 $1=="W"{ panewin[$2]=$3; next }
-                $1=="C"{ prevst[$2]=$3; prevun[$2]=$4; next }
-                $1=="A"{ if($3=="1" && $4+0>=1) active[$2]=1; next }
+                # Skip "none": recording it would make an agent that appears and
+                # finishes inside one tick look like a working->finished edge.
+                $1=="C"{ if($3!="none"){ prevst[$2]=$3; prevun[$2]=$4 } next }
+                $1=="A"{ wins[$2]=1; if($3=="1" && $4+0>=1) active[$2]=1; next }
                 # Each live registry entry is a candidate. Claude adopts a bg "spare"
                 # to run turns while the interactive frontend freezes; they share
                 # cwd (but NOT name — see the merge in END). Keep both (drop only
@@ -342,7 +434,10 @@ if [ "$1" = "--refresh" ]; then
                         # most attention-worthy status for its one tab.
                         if(!(wid in seen) || ord[st]>ord[bst[wid]]){ seen[wid]=1; bst[wid]=st }
                     }
-                    for(w in seen){
+                    # Every window, not just ones with an agent: a window whose
+                    # agent went away needs a "none" row to clear its marker.
+                    for(w in wins){
+                        if(!(w in seen)){ print w"\tnone\t0"; continue }
                         cur=bst[w];
                         # Unread only means "went idle since you last looked", so
                         # it applies to a finished tab you are not currently on.
@@ -362,66 +457,65 @@ if [ "$1" = "--refresh" ]; then
             # keeps the subshell's exit from firing the refresher's cleanup trap
             # (which would delete our live lock).
             [ -s "$bells" ] && ( trap - EXIT INT TERM; "$tink" >/dev/null 2>&1 & )
+
+            # One `;`-separated command list: a `set` per window would just move
+            # the per-window spawn cost out of render and into this loop.
+            resolve_colors "$tmux_sid"
+            push=; cmds=()
+            while IFS=$'\t' read -r w st un; do
+                case "$w" in @*) ;; *) continue ;; esac   # skip the timestamp line
+                render_icon "$st" "$un" "$now"
+                push+="$w=$ICON;"
+                [ ${#cmds[@]} -gt 0 ] && cmds+=( ';' )
+                cmds+=( set -w -t "$w" @agent_tab_icon "$ICON" )
+            done < "$cache"
+
+            # AGENT_TABS_SID spares usage a display-message spawn.
+            useg=$(AGENT_TABS_SID="$tmux_sid" "$SCRIPT_DIR/usage" 2>/dev/null)
+            push+="U=$useg;"
+            [ ${#cmds[@]} -gt 0 ] && cmds+=( ';' )
+            cmds+=( set -g @agent_usage "$useg" )
+            # Unchanged since last tick: an idle session costs zero round-trips.
+            if [ ${#cmds[@]} -gt 0 ] && [ "$push" != "$last_push" ]; then
+                agent_tabs_tmux "${cmds[@]}" 2>/dev/null && last_push=$push
+            fi
         }
         sleep 1
     done
 fi
 
 # ---------------------------------------------------------------------------
-# Reader mode: one invocation per tmux window, every status-interval.
+# Reader mode: print one window's marker. Off the render path now that
+# window-status-format reads @agent_tab_icon directly — kept for hand invocation
+# and as a #() fallback for configs still wired the old way.
 # ---------------------------------------------------------------------------
 win="$1"
 [ -n "$win" ] || exit 0
 [ -n "$TMUX" ] || exit 0
 
+# Prefer session_id from the format string (#{session_id}). Else ask tmux which
+# session owns this window (window ids are server-unique). Last resort: the
+# caller's client session via display-message (hand invocations from a pane).
+tmux_sid="${2:-}"
+if [ -z "$tmux_sid" ]; then
+  tmux_sid="$(agent_tabs_tmux display-message -t "$win" -p '#{session_id}' 2>/dev/null)" || true
+fi
+[ -n "$tmux_sid" ] || tmux_sid="$(agent_tabs_tmux_session_id)"
+[ -n "$tmux_sid" ] || exit 0
+cache="$(agent_tabs_cache_file "$tmux_sid")" || exit 0
+reflock="$(agent_tabs_refresher_lock "$tmux_sid")" || exit 0
+
 now=$(date +%s)
 
-# Per-state colors (fg for the marker; carries through #{window_name} until
-# #[default]). Defaults match the old hard-coded palette. Override with tmux
-# options (preferred) or env vars:
-#
-#   set -g @agent_tabs_color_working          '#3d8fd1'
-#   set -g @agent_tabs_color_needs_permission '#c94922'
-#   set -g @agent_tabs_color_errored          '#c94922'
-#   set -g @agent_tabs_color_unread           '#ac9739'
-#
-#   set-environment -g TABICON_COLOR_WORKING          '#3d8fd1'
-#   set-environment -g TABICON_COLOR_NEEDS_PERMISSION '#c94922'
-#   set-environment -g TABICON_COLOR_ERRORED          '#c94922'
-#   set-environment -g TABICON_COLOR_UNREAD           '#ac9739'
-#
-# Env wins over the @ option when both are set (handy for one-off tweaks).
-# Values are anything tmux accepts in #[fg=...]: #rrggbb, colourN, named colors.
-_tabicon_color() {
-    # $1 = env name, $2 = @option name, $3 = default
-    local env_name=$1 opt=$2 default=$3 v
-    v="${!env_name}"
-    [ -n "$v" ] || v=$(tmux show-option -gqv "$opt" 2>/dev/null)
-    [ -n "$v" ] || v=$default
-    printf '%s' "$v"
-}
-COLOR_WORKING=$(_tabicon_color TABICON_COLOR_WORKING           @agent_tabs_color_working          '#3d8fd1')
-COLOR_PERMISSION=$(_tabicon_color TABICON_COLOR_NEEDS_PERMISSION @agent_tabs_color_needs_permission '#c94922')
-COLOR_ERRORED=$(_tabicon_color TABICON_COLOR_ERRORED           @agent_tabs_color_errored          '#c94922')
-COLOR_UNREAD=$(_tabicon_color TABICON_COLOR_UNREAD            @agent_tabs_color_unread           '#ac9739')
-
-# Working-spinner style: "claude" is Claude Code's own pulsing-asterisk sequence,
-# "braille" the spinning bar, "quad" a corner block orbiting the cell,
-# "quad-heavy" a full block with its empty corner orbiting, "ascii" the classic
-# |/-\ teletype spinner. Override per-session via the environment (e.g. tmux
-# set-environment -g TABICON_SPINNER quad). Any frame count works; the phase is
-# now%<frames> so cycle length just follows the array length.
-SPINNER="${TABICON_SPINNER:-claude}"
-
-# Ensure the shared refresher is alive, else start it detached and move on.
+# Ensure this session's refresher is alive, else start it detached and move on.
 # Steady state is two builtins (read + kill -0) and no fork; only a dead/missing
 # refresher costs a spawn. The subshell reparents it away from this short-lived
 # render process, and </dev/null plus >/dev/null frees tmux's status pipe so the
-# background loop can't stall rendering. The --refresh side is singleton-guarded,
-# so a cold-start burst of spawns collapses to one survivor.
+# background loop can't stall rendering. The --refresh side is singleton-guarded
+# per session_id, so a cold-start burst of spawns collapses to one survivor.
 read -r rpid 2>/dev/null < "$reflock/pid"
 if [ -z "$rpid" ] || ! kill -0 "$rpid" 2>/dev/null; then
-    ( "$0" --refresh >/dev/null 2>&1 </dev/null & )
+    ( "$0" --refresh "$tmux_sid" >/dev/null 2>&1 </dev/null & )
 fi
 
 # Pure in-process cache read — no fork (the old per-window awk ran once per tab
@@ -434,18 +528,6 @@ if [ -r "$cache" ]; then
     done < "$cache"
 fi
 
-case "$status" in
-    working)
-        case "$SPINNER" in
-            braille)    frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) ;;
-            quad)       frames=(▘ ▝ ▗ ▖) ;;       # single corner block orbiting clockwise
-            quad-heavy) frames=(▟ ▙ ▛ ▜) ;;       # full block with the empty corner orbiting clockwise
-            ascii)      frames=('|' '/' '-' '\') ;;   # classic teletype spinner
-            *)          frames=(· ✻ ✽ ✶ ✳ ✢) ;;   # claude: Claude Code's spinner
-        esac
-        printf '#[fg=%s]%s ' "$COLOR_WORKING" "${frames[$(( now % ${#frames[@]} ))]}" ;;
-    needs-permission) printf '#[fg=%s]? ' "$COLOR_PERMISSION" ;;
-    errored)          printf '#[fg=%s]e ' "$COLOR_ERRORED" ;;
-    finished)         [ "$unread" = 1 ] && printf '#[fg=%s]● ' "$COLOR_UNREAD" ;;   # went idle since you last looked
-    *)                : ;;   # finished-and-seen / no session: leave the tab bare (default color)
-esac
+resolve_colors "$tmux_sid"
+render_icon "$status" "$unread" "$now"
+printf '%s' "$ICON"

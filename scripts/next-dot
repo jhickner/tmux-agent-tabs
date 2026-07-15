@@ -7,6 +7,8 @@
 # when nothing is flagged. (Actively "working" tabs are skipped — they are not
 # waiting on you.)
 #
+# Scoped to the current tmux session (same as tab-icon's cache).
+#
 # Bound automatically by the plugin (see @agent_tabs_next_key in agent-tabs.tmux);
 # to bind by hand instead:
 #     bind -n M-a run-shell '/path/to/tmux-agent-tabs/scripts/next-dot'
@@ -18,7 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
 . "$SCRIPT_DIR/paths.sh"
 
 [ -n "$TMUX" ] || exit 0
-cache="$(agent_tabs_state_dir)/tabicons.cache"
+cache="$(agent_tabs_cache_file)" || exit 0
 [ -f "$cache" ] || exit 0
 
 # Flagged windows, one #{window_id} per line. Cache lines are
@@ -30,11 +32,11 @@ flagged=$(awk -F'\t' '
 ' "$cache")
 [ -n "$flagged" ] || exit 0
 
-cur=$(tmux display-message -p '#{window_id}')
+cur=$(agent_tabs_tmux display-message -p '#{window_id}')
 
-# tmux's own all-sessions window order gives each window a stable rank; pick the
-# first flagged window ranked after the current one, else wrap to the first.
-target=$(tmux list-windows -a -F '#{window_id}' | awk -v cur="$cur" -v flagged="$flagged" '
+# This session's window order gives each window a stable rank; pick the first
+# flagged window ranked after the current one, else wrap to the first.
+target=$(agent_tabs_tmux list-windows -F '#{window_id}' | awk -v cur="$cur" -v flagged="$flagged" '
     BEGIN{ n=split(flagged, d, "\n"); for(i=1;i<=n;i++) isflag[d[i]]=1 }
     { ord[NR]=$0; if($0==cur) currank=NR }
     END{
@@ -49,10 +51,4 @@ target=$(tmux list-windows -a -F '#{window_id}' | awk -v cur="$cur" -v flagged="
     }')
 [ -n "$target" ] || exit 0
 
-# Resolve the window id to session:index and move the client there — select-window
-# alone can't cross sessions, so switch the client first.
-read -r sess idx < <(tmux list-windows -a -F '#{window_id} #{session_name} #{window_index}' \
-    | awk -v t="$target" '$1==t{print $2, $3; exit}')
-[ -n "$sess" ] || exit 0
-tmux switch-client -t "$sess"
-tmux select-window -t "$sess:$idx"
+agent_tabs_tmux select-window -t "$target"
