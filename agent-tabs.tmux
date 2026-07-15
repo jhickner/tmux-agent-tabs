@@ -117,9 +117,14 @@ t set-hook -g client-attached[99] \
 next_key="$(t show-option -gqv @agent_tabs_next_key)"
 [ -n "$next_key" ] || next_key='M-a'
 if [ "$next_key" != "off" ]; then
+    # '#{session_id}' is expanded by tmux against the client that pressed the
+    # key. next-dot cannot work this out for itself: a display-message from
+    # inside the script answers for the most recent client, so a second client
+    # on a second session would jump the wrong one. Single-quoted — ids are like
+    # $3 and tmux runs this through sh.
     if [ "$(t show-option -gqv @agent_tabs_next_prefix)" = "on" ]; then
-        t bind-key    "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot"
+        t bind-key    "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot '#{session_id}'"
     else
-        t bind-key -n "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot"
+        t bind-key -n "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot '#{session_id}'"
     fi
 fi

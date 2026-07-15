@@ -18,8 +18,11 @@
 #   ●      finished since you last looked at that tab ("unread" dot)
 #   (none) finished-and-seen / not a session  -> tab left alone
 #
-# Marker style is closed after the glyph (#[default]); window name uses the
-# normal window-status style. bg=default keeps markers from painting a block.
+# Marker style is left open past the glyph, so #{window_name} and anything else
+# after #{agent_tab_icon} in the format inherit the state color. tmux's
+# push-default/pop-default around window-status-format confines it to that tab —
+# it can't bleed into the separator or the next window. bg=default keeps markers
+# from painting a block.
 #
 # Architecture — why a background refresher.
 # Every expensive input the status join needs (ps, session-scoped
@@ -109,9 +112,9 @@ emit_json() {
 # render_icon <status> <unread> <now> — sets ICON, empty for a bare tab.
 # printf -v, not stdout: $(...) here would fork a subshell per window per tick.
 #
-# Close the style after the glyph (#[default]) so only the marker is tinted,
-# not the whole #{window_name}. bg=default avoids a filled block on transparent
-# status bars.
+# The style is deliberately left open past the glyph so the window name inherits
+# the state color; pop-default in status-format ends it at the tab boundary.
+# bg=default avoids a filled block on transparent status bars.
 render_icon() {
     local st=$1 un=$2 now=$3 frames g=
     ICON=
@@ -125,14 +128,14 @@ render_icon() {
                 *)          frames=(· ✻ ✽ ✶ ✳ ✢) ;;   # claude: Claude Code's spinner
             esac
             g="${frames[$(( now % ${#frames[@]} ))]}"
-            printf -v ICON '#[fg=%s,bg=default]%s#[default] ' "$COLOR_WORKING" "$g" ;;
+            printf -v ICON '#[fg=%s,bg=default]%s ' "$COLOR_WORKING" "$g" ;;
         needs-permission)
-            printf -v ICON '#[fg=%s,bg=default]?#[default] ' "$COLOR_PERMISSION" ;;
+            printf -v ICON '#[fg=%s,bg=default]? ' "$COLOR_PERMISSION" ;;
         errored)
-            printf -v ICON '#[fg=%s,bg=default]e#[default] ' "$COLOR_ERRORED" ;;
+            printf -v ICON '#[fg=%s,bg=default]e ' "$COLOR_ERRORED" ;;
         finished)
             # went idle since you last looked
-            [ "$un" = 1 ] && printf -v ICON '#[fg=%s,bg=default]●#[default] ' "$COLOR_UNREAD" ;;
+            [ "$un" = 1 ] && printf -v ICON '#[fg=%s,bg=default]● ' "$COLOR_UNREAD" ;;
         *)  : ;;   # finished-and-seen / no session: leave the tab bare (default color)
     esac
 }
@@ -180,12 +183,36 @@ if [ "$1" = "--refresh" ]; then
         mkdir "$reflock" 2>/dev/null || exit 0        # lost the reclaim race
     fi
     echo $$ > "$reflock/pid"
+
+    # Second guard, on the server rather than the filesystem. The lock above
+    # protects the lock's own path; this protects what refreshers actually
+    # contend for — @agent_tab_icon on this server. Any future change that makes
+    # two refreshers claim different lock paths (as an @agent_tabs_dir change
+    # once did) still lands them on one option, and a filesystem lock cannot see
+    # that. Registering here means the newest refresher wins and every older one
+    # notices the mismatch and exits within a tick.
+    #
+    # Losers exit at the lock claim above and never reach this, so a live
+    # refresher can't be evicted by a process that isn't about to run.
+    owner_opt="@agent_tabs_refresher_$tmux_sid"
+    agent_tabs_tmux set-option -gq "$owner_opt" $$ 2>/dev/null
+
     # Only EXIT releases the lock. A signal must EXIT (not just clean up and
     # fall back into the loop): a bare `trap cleanup TERM` would delete our own
     # live lock and then resume looping lockless, letting a reader spawn a
     # second refresher. `trap exit` routes the signal through the EXIT trap and
     # actually stops the loop.
-    trap 'rm -f "$reflock/pid" 2>/dev/null; rmdir "$reflock" 2>/dev/null' EXIT
+    #
+    # Release deregisters only what is still ours: an evicted refresher runs this
+    # too, and blindly unsetting the option there would clear the pid of the live
+    # owner that just replaced us — reopening the gap the registration closes.
+    release() {
+        rm -f "$reflock/pid" 2>/dev/null; rmdir "$reflock" 2>/dev/null
+        [ "$(agent_tabs_tmux show-option -gqv "$owner_opt" 2>/dev/null)" = $$ ] &&
+            agent_tabs_tmux set-option -gqu "$owner_opt" 2>/dev/null
+        return 0
+    }
+    trap release EXIT
     trap 'exit' INT TERM
 
     # Sibling chime script, resolved relative to this script so it works wherever
@@ -198,8 +225,25 @@ if [ "$1" = "--refresh" ]; then
         # session / server exit), so an on-demand refresher doesn't linger.
         # A live session with zero panes is rare but still succeeds here; a
         # transient hiccup needs 5 in a row to exit.
-        if agent_tabs_tmux list-panes -s -t "$tmux_sid" >/dev/null 2>&1; then fail=0
+        #
+        # Same call carries the owner registration back: every pane prints the
+        # global option, so any line is our answer and the exit status is still
+        # the liveness signal. Folded in rather than added alongside — this is
+        # the once-a-second path, and it was already paying for this call.
+        # (display-message would be the obvious reader but silently falls back to
+        # another session when ours is gone, so it can't do double duty here.)
+        #
+        # Trim to the first line in-shell: piping to head would make $? head's,
+        # which is ~always 0, and silently cost us the liveness signal above.
+        if owner=$(agent_tabs_tmux list-panes -s -t "$tmux_sid" \
+                       -F "#{$owner_opt}" 2>/dev/null); then fail=0
         else fail=$((fail + 1)); [ "$fail" -ge 5 ] && exit 0; fi
+        owner="${owner%%$'\n'*}"
+
+        # A newer refresher registered itself: stand down. Empty means nobody has
+        # (an older plugin version, or the option got cleared) — not a signal to
+        # exit, or a fresh checkout's first refresher would kill itself.
+        if [ -n "$owner" ] && [ "$owner" != $$ ]; then exit 0; fi
 
         now=$(date +%s)
         # Bell request list, truncated every rebuild: awk appends one line per

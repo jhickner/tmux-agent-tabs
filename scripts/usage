@@ -2,13 +2,13 @@
 #
 # usage — Claude + Grok subscription usage for tmux status-right
 #
-# Prints compact labeled percent + reset countdown for each provider that
-# currently has an open session:
+# Prints each provider as its mark, then percent + reset countdown, for every
+# provider that currently has an open session:
 #
-#     claude: 73% ⟳ 1h42m  grok: 2% ⟳ 16d
+#     ✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 16d
 #
 # Only Claude usage is shown when a Claude Code session is open; only Grok when
-# a Grok Build session is open. No progress bar — just the label, percent, and
+# a Grok Build session is open. No progress bar — just the mark, percent, and
 # countdown (5-hour window for Claude, weekly credits pool for Grok).
 #
 # Wire it into status-right (see README). tmux reruns status-right every
@@ -55,8 +55,10 @@ now=$(date +%s)
 
 mkdir -p "$dir" "$rundir" 2>/dev/null
 
-# Color by how close to the cap we are (accent <50, yellow <80, red ≥80).
-pct_color() { local p=$1; if ((p>=80)); then printf 167; elif ((p>=50)); then printf 179; else printf 114; fi; }
+# Stay quiet until the budget is nearly gone: plain until under 10% is left,
+# then red. p is utilization (percent *used*), so "10% left" is p>=90.
+# Returns a whole color token, not a number — "default" is not a colourN.
+pct_color() { local p=$1; if ((p>=90)); then printf colour167; else printf default; fi; }
 
 # Is any agent working in this tmux session right now?
 # Cache lines: "window<TAB>status<TAB>unread". Absent cache ⇒ not working, so we
@@ -332,15 +334,23 @@ refresh_provider() {
     fi
 }
 
-# Render one segment: "label: N% ⟳ XhYm". Empty string if not showable.
-# Uses: subbed has_data pct resets_epoch; $1=label
+# Render one segment: "<mark> N% ⟳ XhYm". Empty string if not showable.
+# Uses: subbed has_data pct resets_epoch; $1=provider (claude|grok)
 render_segment() {
-    local label=$1 col rc diff h m d
+    local provider=$1 mark col rc diff h m d
     [ "$subbed" = 1 ] || return 0
     [ "$has_data" = 1 ] || return 0
     ((pct<0)) && pct=0; ((pct>100)) && pct=100
+    # Providers show as their mark rather than their name. Hex, not colourN:
+    # #d97757 is Claude's brand orange and no 256-color slot is close. A new
+    # provider without a mark falls back to its bare name, so it still renders.
+    case "$provider" in
+        claude) mark='#[fg=#d97757]✻' ;;
+        grok)   mark='#[fg=#ffffff]𝕏' ;;
+        *)      mark="#[fg=colour244]${provider}:" ;;
+    esac
     col=$(pct_color "$pct")
-    printf '#[fg=colour244]%s: #[fg=colour%s,bold]%s%%#[nobold]' "$label" "$col" "$pct"
+    printf '%s #[fg=%s,bold]%s%%#[nobold]' "$mark" "$col" "$pct"
     if [ "$resets_epoch" -gt "$now" ] 2>/dev/null; then
         diff=$(( resets_epoch - now ))
         d=$(( diff / 86400 ))

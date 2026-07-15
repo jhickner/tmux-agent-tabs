@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
 #
-# next-dot — switch the tmux client to the next window that wants your
-# attention: a finished-while-away session (the ● dot), one blocked on a
+# next-dot [session_id] — switch the tmux client to the next window that wants
+# your attention: a finished-while-away session (the ● dot), one blocked on a
 # permission prompt (?), or one that errored (e) — the same markers
 # tab-icon paints on the tab. Cycles in window order and wraps; a no-op
 # when nothing is flagged. (Actively "working" tabs are skipped — they are not
 # waiting on you.)
 #
-# Scoped to the current tmux session (same as tab-icon's cache).
+# Scoped to one tmux session (same as tab-icon's cache). Pass the session id:
+# tmux expands #{session_id} in the binding against the client that pressed the
+# key, which is the only reliable answer. Asking here instead — a bare
+# `display-message -p '#{session_id}'` — resolves against tmux's most recently
+# used client, not the one that invoked us: with two clients on two sessions it
+# returns the *other* session, and the jump lands in the wrong one. The argument
+# is also what makes this correct across servers (the cache key needs both).
 #
 # Bound automatically by the plugin (see @agent_tabs_next_key in agent-tabs.tmux);
 # to bind by hand instead:
-#     bind -n M-a run-shell '/path/to/tmux-agent-tabs/scripts/next-dot'
+#     bind -n M-a run-shell "/path/to/tmux-agent-tabs/scripts/next-dot '#{session_id}'"
 # Visiting a window clears its dot on tab-icon's next rebuild, so
 # repeated presses walk through every waiting tab and then stop.
 
@@ -20,7 +26,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
 . "$SCRIPT_DIR/paths.sh"
 
 [ -n "$TMUX" ] || exit 0
-cache="$(agent_tabs_cache_file)" || exit 0
+
+# No argument = invoked by hand from a pane; the bare lookup is right whenever
+# there is only one client, and there is nothing better to ask from here.
+sid="${1:-}"
+[ -n "$sid" ] || sid="$(agent_tabs_tmux_session_id)"
+[ -n "$sid" ] || exit 0
+
+cache="$(agent_tabs_cache_file "$sid")" || exit 0
 [ -f "$cache" ] || exit 0
 
 # Flagged windows, one #{window_id} per line. Cache lines are
@@ -32,11 +45,13 @@ flagged=$(awk -F'\t' '
 ' "$cache")
 [ -n "$flagged" ] || exit 0
 
-cur=$(agent_tabs_tmux display-message -p '#{window_id}')
+# -t "$sid" on both: untargeted, these answer for the most recent client's
+# session, which is not necessarily ours (see the header).
+cur=$(agent_tabs_tmux display-message -pt "$sid" '#{window_id}')
 
 # This session's window order gives each window a stable rank; pick the first
 # flagged window ranked after the current one, else wrap to the first.
-target=$(agent_tabs_tmux list-windows -F '#{window_id}' | awk -v cur="$cur" -v flagged="$flagged" '
+target=$(agent_tabs_tmux list-windows -t "$sid" -F '#{window_id}' | awk -v cur="$cur" -v flagged="$flagged" '
     BEGIN{ n=split(flagged, d, "\n"); for(i=1;i<=n;i++) isflag[d[i]]=1 }
     { ord[NR]=$0; if($0==cur) currank=NR }
     END{

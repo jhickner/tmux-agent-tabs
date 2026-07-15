@@ -9,7 +9,7 @@ unread `●` so you can jump straight to it.
 
 ```
   ⠙ my-project   ● other-tab   ? needs-you   plain-shell
-                                    claude: 73% ⟳1h42m  grok: 2% ⟳16d
+                                          ✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 16d
 ```
 
 ![agent-tabs demo](demo/demo.gif)
@@ -139,11 +139,12 @@ treats open plan-approval / question waits as `?`.
 
 ## Usage readout (Claude + Grok)
 
-`#{agent_usage}` prints a labeled percent and reset countdown for each provider
-that currently has an open session:
+`#{agent_usage}` prints each provider's mark — `✻` for Claude, `𝕏` for Grok —
+with its percent and reset countdown, for each provider that currently has an
+open session:
 
 ```
-claude: 73% ⟳1h42m  grok: 2% ⟳16d
+✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 16d
 ```
 
 | Provider | Shown when | Metric | Auth |
