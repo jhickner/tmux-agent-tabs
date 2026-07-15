@@ -4,6 +4,10 @@ Status markers on your tmux window tabs for coding-agent sessions — Claude Cod
 [pi](https://github.com/earendil-works), and [Grok Build](https://grok.x.ai) —
 plus an optional subscription usage readout.
 
+![agent-tabs demo](demo.gif)
+
+Live Claude / pi / Grok tabs: spinner while working, `●` when a background tab finishes, `?` when Grok is waiting on a question. Re-record with `demo/record.sh` (needs [VHS](https://github.com/charmbracelet/vhs), plus the three agents on `PATH`).
+
 When a session is working you get a spinner; when it needs you, `?` or `e` or an
 unread `●` so you can jump straight to it.
 
@@ -11,10 +15,6 @@ unread `●` so you can jump straight to it.
   ⠙ my-project   ● other-tab   ? needs-you   plain-shell
                                           ✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 16d
 ```
-
-![agent-tabs demo](demo/demo.gif)
-
-Live Claude / pi / Grok tabs: spinner while working, `●` when a background tab finishes, `?` when Grok is waiting on a question. Re-record with `demo/record.sh` (needs [VHS](https://github.com/charmbracelet/vhs), plus the three agents on `PATH`).
 
 ## Install (TPM)
 
