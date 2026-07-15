@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+#
+# usage — Claude + Grok subscription usage for tmux status-right
+#
+# Prints compact labeled percent + reset countdown for each provider that
+# currently has an open session:
+#
+#     claude: 73% ⟳1h42m  grok: 2% ⟳16d
+#
+# Only Claude usage is shown when a Claude Code session is open; only Grok when
+# a Grok Build session is open. No progress bar — just the label, percent, and
+# countdown (5-hour window for Claude, monthly billing period for Grok).
+#
+# Wire it into status-right (see README). tmux reruns status-right every
+# status-interval (1s), so this script must be cheap: it RENDERS from caches
+# on every call and only REFRESHES those caches on a slow cadence. The refresh
+# is the only thing that ever talks to the network; endpoints are treated as
+# rate-limited, so the policy is deliberately timid:
+#
+#   - NEVER on startup: the first refresh waits out STARTUP_DELAY after this
+#     script first arms that provider's cache, so relaunching tmux makes no
+#     request at all.
+#   - at most once per POLL_INTERVAL thereafter (per provider).
+#   - ONLY while some agent session is actually working (usage climbs only
+#     then) AND that provider has an open session; otherwise the endpoint is
+#     left alone. "Working" is read for free from the tab-icon cache.
+#
+# Each provider cache (<state_dir>/usage.cache, grok-usage.cache) is one line:
+#   <startup_epoch> <last_fetch_epoch> <resets_epoch> <subscription?> <has_data?> <pct> <fails>
+# has_data stays 0 until a real reading lands. fails is consecutive failed-fetch
+# count that drives exponential backoff (0 while healthy).
+
+# ---------------------------------------------------------------------------
+# PLACEHOLDER MODE. While 1, this script never touches the network: the refresh
+# synthesizes a usage reading so the look and feel can be dialed in, and each
+# cache is seeded on first arm (still without any request). Flip to 0 for real
+# endpoints — the timing/open/working gates below already hold.
+# ---------------------------------------------------------------------------
+PLACEHOLDER=0
+
+POLL_INTERVAL=180     # seconds between refreshes while a session is working
+STARTUP_DELAY=120     # seconds after first arm before the first refresh
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
+# shellcheck source=paths.sh
+. "$SCRIPT_DIR/paths.sh"
+
+dir="$(agent_tabs_state_dir)"
+claude_sessions="$(agent_tabs_claude_sessions)"
+tabcache="$dir/tabicons.cache"    # tab-icon script's cache; reused as a work signal
+now=$(date +%s)
+
+mkdir -p "$dir" 2>/dev/null
+
+# Color by how close to the cap we are (accent <50, yellow <80, red ≥80).
+pct_color() { local p=$1; if ((p>=80)); then printf 167; elif ((p>=50)); then printf 179; else printf 114; fi; }
+
+# Is any agent session working right now? tabicons.cache: "window<TAB>status<TAB>unread".
+# Absent cache ⇒ not working, so we never poll blind.
+any_working() {
+    [ -f "$tabcache" ] || return 1
+    awk -F'\t' '$2=="working"{f=1} END{exit f?0:1}' "$tabcache" 2>/dev/null
+}
+
+# Open Claude Code session: a registry entry whose pid is still alive.
+claude_open() {
+    local f pid
+    [ -d "$claude_sessions" ] || return 1
+    for f in "$claude_sessions"/*.json; do
+        [ -f "$f" ] || continue
+        pid=$(sed -n 's/.*"pid"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# Open Grok Build session: an active_sessions.json entry whose pid is still alive.
+# No jq required — sed out "pid": N pairs (roster is tiny).
+grok_open() {
+    local f pid
+    f="$HOME/.grok/active_sessions.json"
+    [ -f "$f" ] || return 1
+    while read -r pid; do
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+    done < <(sed -n 's/.*"pid"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p' "$f")
+    return 1
+}
+
+# ISO-8601 → epoch seconds (pure awk; GNU date can shadow BSD date -j on macOS).
+# Handles trailing Z and ±HH:MM offsets. Shared by Claude resets_at and Grok period end.
+iso_to_epoch_awk='
+function dfc(y,m,d,   era,yoe,doy,doe){
+    if(m<=2)y--; era=int((y>=0?y:y-399)/400); yoe=y-era*400;
+    doy=int((153*(m+(m>2?-3:9))+2)/5)+d-1;
+    doe=yoe*365+int(yoe/4)-int(yoe/100)+doy;
+    return era*146097+doe-719468 }
+function iso(t,   a,b,o,off,rest,c,dd,ss){
+    sub(/Z$/,"+00:00",t);
+    if(split(t,a,"T")<2)return 0; split(a[1],b,"-");
+    dd=dfc(b[1]+0,b[2]+0,b[3]+0); split(substr(a[2],1,8),o,":");
+    ss=((dd*24+o[1])*60+o[2])*60+o[3]; rest=substr(a[2],9);
+    if(match(rest,/[+-]/)){ c=substr(rest,RSTART,1); split(substr(rest,RSTART+1),off,":");
+        ss-=(off[1]*3600+off[2]*60)*(c=="-"?-1:1) } return ss }
+'
+
+# Coerce a cache line's fields to safe defaults (mutates caller-scoped vars via namerefs
+# would be ideal; we just echo a cleaned line and re-read).
+read_cache() {
+    # $1 = cache path; sets: startup last_fetch resets_epoch subbed has_data pct fails
+    read -r startup last_fetch resets_epoch subbed has_data pct fails < <(sed -n '1p' "$1" 2>/dev/null)
+    : "${startup:=$now}" "${last_fetch:=0}" "${resets_epoch:=0}" "${subbed:=1}" "${has_data:=0}" "${pct:=0}" "${fails:=0}"
+    case "$startup"      in ''|*[!0-9]*) startup=$now ;; esac
+    case "$last_fetch"   in ''|*[!0-9]*) last_fetch=0 ;; esac
+    case "$resets_epoch" in ''|*[!0-9]*) resets_epoch=0 ;; esac
+    case "$pct"          in ''|*[!0-9]*) pct=0 ;; esac
+    case "$subbed"       in ''|*[!0-9]*) subbed=1 ;; esac
+    case "$has_data"     in ''|*[!0-9]*) has_data=0 ;; esac
+    case "$fails"        in ''|*[!0-9]*) fails=0 ;; esac
+}
+
+write_cache() {
+    # $1 = cache path; uses current startup/last_fetch/... vars
+    local c=$1
+    printf '%s %s %s %s %s %s %s\n' \
+        "$startup" "$last_fetch" "$resets_epoch" "$subbed" "$has_data" "$pct" "$fails" \
+        > "$c.tmp" && mv -f "$c.tmp" "$c"
+}
+
+# ---- Claude fetch: OAuth usage, five_hour window ----------------------------
+# Sets: got (util or -1), resets_epoch, subbed, fetched (1 if network hit).
+fetch_claude() {
+    got=-1
+    fetched=0
+    local cred token subtype expires cfg resp
+    if [ "$PLACEHOLDER" = 1 ]; then
+        got=$(awk -v t="$now" 'BEGIN{ p=int(45+25*sin(t/300.0)); print p }')
+        resets_epoch=$(( now + (18000 - now % 18000) ))
+        subbed=1
+        return
+    fi
+    # Keychain first (live token Claude Code refreshes); file is a stale fallback.
+    # First Keychain read may pop a one-time macOS "Always Allow" dialog.
+    cred=""
+    command -v security >/dev/null 2>&1 && \
+        cred=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null)
+    [ -n "$cred" ] || cred=$(cat "$HOME/.claude/.credentials.json" 2>/dev/null)
+    token=$(printf '%s' "$cred"   | sed -n 's/.*"accessToken"[ ]*:[ ]*"\([^"]*\)".*/\1/p')
+    subtype=$(printf '%s' "$cred" | sed -n 's/.*"subscriptionType"[ ]*:[ ]*"\([^"]*\)".*/\1/p')
+    expires=$(printf '%s' "$cred" | sed -n 's/.*"expiresAt"[ ]*:[ ]*\([0-9]*\).*/\1/p')
+    if [ -z "$token" ] || [ -z "$subtype" ] || [ "$subtype" = free ]; then
+        subbed=0
+        return
+    elif [ -n "$expires" ] && [ "$expires" -lt "$(( now * 1000 ))" ]; then
+        subbed=1   # subscribed but token stale: skip request, wait for Claude refresh
+        return
+    fi
+    subbed=1
+    fetched=1
+    cfg=$(mktemp "${TMPDIR:-/tmp}/cusage-XXXXXX")
+    chmod 600 "$cfg"
+    {
+        printf 'url = "https://api.anthropic.com/api/oauth/usage"\n'
+        printf 'header = "Authorization: Bearer %s"\n' "$token"
+        printf 'header = "anthropic-beta: oauth-2025-04-20"\n'
+        printf 'header = "Content-Type: application/json"\n'
+    } > "$cfg"
+    resp=$(curl -sS --max-time 10 -K "$cfg" 2>/dev/null)
+    rm -f "$cfg"
+    # Flatten to one line so a pretty-printed body cannot emit multiple util/resets pairs.
+    read -r got resets_epoch _rest < <(printf '%s' "$resp" | tr '\n' ' ' | awk "
+        $iso_to_epoch_awk
+        { s=\$0; i=index(s,\"\\\"five_hour\\\"\"); if(i){ s=substr(s,i) }
+          p=\"\"; r=0;
+          if(match(s,/\"utilization\"[ ]*:[ ]*[0-9.]+/)){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,\"\",v); p=v }
+          if(match(s,/\"resets_at\"[ ]*:[ ]*\"[^\"]*\"/)){ v=substr(s,RSTART,RLENGTH); sub(/.*\"resets_at\"[ ]*:[ ]*\"/,\"\",v); sub(/\".*/,\"\",v); r=iso(v) }
+          printf \"%s %s\", (p==\"\"?\"-1\":p), (r==\"\"?\"0\":r) }")
+}
+
+# ---- Grok fetch: monthly credits via cli-chat-proxy billing -----------------
+# Sets: got (pct or -1), resets_epoch, subbed, fetched.
+fetch_grok() {
+    got=-1
+    fetched=0
+    local auth token expires cfg resp
+    if [ "$PLACEHOLDER" = 1 ]; then
+        got=$(awk -v t="$now" 'BEGIN{ p=int(20+15*sin(t/400.0)); print p }')
+        # synthetic month-ish boundary (~30d from a 5h phase for variety)
+        resets_epoch=$(( now + (2592000 - now % 2592000) ))
+        subbed=1
+        return
+    fi
+    auth=$(cat "$HOME/.grok/auth.json" 2>/dev/null)
+    if [ -z "$auth" ]; then
+        subbed=0
+        return
+    fi
+    # Prefer the entry with the latest expires_at (ISO). Auth file is a map of
+    # issuer::client → credential objects; take the max-expiry key that has a token.
+    read -r token expires < <(printf '%s' "$auth" | tr '\n' ' ' | awk "
+        $iso_to_epoch_awk
+        {
+          s=\$0; best_exp=0; best_tok=\"\";
+          while (match(s, /\"key\"[ ]*:[ ]*\"[^\"]+\"/)) {
+            k=substr(s,RSTART,RLENGTH); sub(/.*\"key\"[ ]*:[ ]*\"/,\"\",k); sub(/\".*/,\"\",k);
+            rest=substr(s,RSTART+RLENGTH);
+            # look ahead for expires_at near this entry (next few hundred chars is enough)
+            chunk=substr(rest,1,400);
+            e=0;
+            if (match(chunk, /\"expires_at\"[ ]*:[ ]*\"[^\"]+\"/)) {
+              v=substr(chunk,RSTART,RLENGTH); sub(/.*\"expires_at\"[ ]*:[ ]*\"/,\"\",v); sub(/\".*/,\"\",v);
+              e=iso(v);
+            }
+            if (k!=\"\" && e>=best_exp) { best_exp=e; best_tok=k; }
+            s=rest;
+          }
+          printf \"%s %s\", best_tok, best_exp
+        }")
+    if [ -z "$token" ]; then
+        subbed=0
+        return
+    fi
+    # expires is epoch seconds from awk; skip if past (Grok CLI refreshes auth.json).
+    case "$expires" in ''|*[!0-9]*) expires=0 ;; esac
+    if [ "$expires" -gt 0 ] && [ "$expires" -lt "$now" ]; then
+        subbed=1
+        return
+    fi
+    subbed=1
+    fetched=1
+    cfg=$(mktemp "${TMPDIR:-/tmp}/gusage-XXXXXX")
+    chmod 600 "$cfg"
+    {
+        printf 'url = "https://cli-chat-proxy.grok.com/v1/billing"\n'
+        printf 'header = "Authorization: Bearer %s"\n' "$token"
+        printf 'header = "Accept: application/json"\n'
+    } > "$cfg"
+    resp=$(curl -sS --max-time 10 -K "$cfg" 2>/dev/null)
+    rm -f "$cfg"
+    # used.val / monthlyLimit.val → percent; billingPeriodEnd → resets_epoch.
+    # Field order in JSON varies; match each by name on a flattened line.
+    read -r got resets_epoch _rest < <(printf '%s' "$resp" | tr '\n' ' ' | awk "
+        $iso_to_epoch_awk
+        {
+          s=\$0; used=\"\"; lim=\"\"; r=0;
+          if (match(s, /\"monthlyLimit\"[ ]*:[ ]*\{[ ]*\"val\"[ ]*:[ ]*[0-9.]+/)) {
+            v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,\"\",v); lim=v;
+          }
+          if (match(s, /\"used\"[ ]*:[ ]*\{[ ]*\"val\"[ ]*:[ ]*[0-9.]+/)) {
+            v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,\"\",v); used=v;
+          }
+          if (match(s, /\"billingPeriodEnd\"[ ]*:[ ]*\"[^\"]*\"/)) {
+            v=substr(s,RSTART,RLENGTH); sub(/.*\"billingPeriodEnd\"[ ]*:[ ]*\"/,\"\",v); sub(/\".*/,\"\",v); r=iso(v);
+          }
+          if (lim==\"\" || lim+0<=0 || used==\"\") { printf \"-1 %s\", (r==\"\"?\"0\":r); next }
+          p=int((used+0)*100.0/(lim+0)+0.5);
+          if(p<0)p=0; if(p>100)p=100;
+          printf \"%s %s\", p, (r==\"\"?\"0\":r)
+        }")
+}
+
+# Refresh one provider. $1=name (claude|grok), $2=cache path, $3=lock path.
+# Uses open-session check already done by caller (only called when open).
+refresh_provider() {
+    local name=$1 cache=$2 lock=$3
+    local first_run=0 due=0 eff b
+
+    read_cache "$cache"
+    [ -f "$cache" ] || first_run=1
+
+    eff=$POLL_INTERVAL; b=$fails
+    while [ "$b" -gt 0 ] && [ "$eff" -lt 2880 ]; do eff=$(( eff * 2 )); b=$(( b - 1 )); done
+    due=0
+    if [ "$(( now - startup ))" -ge "$STARTUP_DELAY" ] && \
+       [ "$(( now - last_fetch ))" -ge "$eff" ]; then
+        due=1
+    fi
+
+    # first_run always arms the cache; real/poll fetches need due + any_working.
+    if { [ "$first_run" = 1 ] || { [ "$due" = 1 ] && any_working; }; } \
+       && mkdir "$lock" 2>/dev/null; then
+        trap 'rmdir "'"$lock"'" 2>/dev/null' EXIT
+
+        if [ "$first_run" = 1 ]; then
+            startup=$now
+            if [ "$PLACEHOLDER" = 1 ]; then
+                if [ "$name" = claude ]; then
+                    pct=$(awk -v t="$now" 'BEGIN{ p=int(45+25*sin(t/300.0)); print p }')
+                    resets_epoch=$(( now + (18000 - now % 18000) ))
+                else
+                    pct=$(awk -v t="$now" 'BEGIN{ p=int(20+15*sin(t/400.0)); print p }')
+                    resets_epoch=$(( now + (2592000 - now % 2592000) ))
+                fi
+                has_data=1
+                subbed=1
+            fi
+        elif [ "$due" = 1 ]; then
+            got=-1
+            fetched=0
+            if [ "$name" = claude ]; then
+                fetch_claude
+            else
+                fetch_grok
+            fi
+            # Good reading updates pct/has_data and clears backoff; failed network
+            # hit ratchets fails; expired-token skip (fetched=0) leaves counters alone.
+            if awk -v p="$got" 'BEGIN{exit !(p+0>=0)}'; then
+                pct=$(awk -v p="$got" 'BEGIN{printf "%d", (p<0?0:(p>100?100:p+0.5))}')
+                has_data=1
+                fails=0
+            elif [ "$fetched" = 1 ] && [ "$fails" -lt 4 ]; then
+                fails=$(( fails + 1 ))
+            fi
+            last_fetch=$now
+        fi
+
+        write_cache "$cache"
+        rmdir "$lock" 2>/dev/null
+        trap - EXIT
+    fi
+}
+
+# Render one segment: "label: N% ⟳XhYm". Empty string if not showable.
+# Uses: subbed has_data pct resets_epoch; $1=label
+render_segment() {
+    local label=$1 col rc diff h m d
+    [ "$subbed" = 1 ] || return 0
+    [ "$has_data" = 1 ] || return 0
+    ((pct<0)) && pct=0; ((pct>100)) && pct=100
+    col=$(pct_color "$pct")
+    printf '#[fg=colour244]%s: #[fg=colour%s,bold]%s%%#[nobold]' "$label" "$col" "$pct"
+    if [ "$resets_epoch" -gt "$now" ] 2>/dev/null; then
+        diff=$(( resets_epoch - now ))
+        d=$(( diff / 86400 ))
+        h=$(( (diff % 86400) / 3600 ))
+        m=$(( (diff % 3600) / 60 ))
+        if ((d>0)); then rc="${d}d"; ((h>0)) && rc="${rc}${h}h"
+        elif ((h>0)); then rc="${h}h${m}m"
+        else rc="${m}m"; fi
+        printf ' #[fg=colour244]⟳%s' "$rc"
+    fi
+}
+
+# ---- main -------------------------------------------------------------------
+claude_cache="$dir/usage.cache"
+claude_lock="$dir/usage.lock"
+grok_cache="$dir/grok-usage.cache"
+grok_lock="$dir/grok-usage.lock"
+
+have_claude=0
+have_grok=0
+claude_open && have_claude=1
+grok_open && have_grok=1
+
+# Nothing open → stay silent (no network, no output).
+[ "$have_claude" = 1 ] || [ "$have_grok" = 1 ] || exit 0
+
+[ "$have_claude" = 1 ] && refresh_provider claude "$claude_cache" "$claude_lock"
+[ "$have_grok" = 1 ] && refresh_provider grok "$grok_cache" "$grok_lock"
+
+parts=()
+if [ "$have_claude" = 1 ]; then
+    read_cache "$claude_cache"
+    seg=$(render_segment claude)
+    [ -n "$seg" ] && parts+=("$seg")
+fi
+if [ "$have_grok" = 1 ]; then
+    read_cache "$grok_cache"
+    seg=$(render_segment grok)
+    [ -n "$seg" ] && parts+=("$seg")
+fi
+
+[ "${#parts[@]}" -eq 0 ] && exit 0
+
+out="${parts[0]}"
+for ((i=1; i<${#parts[@]}; i++)); do
+    out+="  ${parts[i]}"
+done
+printf '%s#[default]' "$out"

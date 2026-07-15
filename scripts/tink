@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+#
+# tink — play a short "turn finished" chime once and exit.
+#
+# Called by tab-icon when a background tab completes a turn. Kept as its
+# own script so the sound is trivial to swap or silence in one place, and so the
+# player/sound probing lives off the hot status path.
+#
+# Discovery, each overridable by env (set either in your shell/tmux env):
+#   AGENT_TINK_SOUND    path to the audio file to play
+#   AGENT_TINK_PLAYER   player command name (invoked as "<player> <file>")
+# With neither set we probe for a platform-appropriate player and a system
+# chime. If nothing suitable is found this is a silent no-op (exit 0): the
+# caller runs us detached with stdout/stderr to /dev/null, so a missing player
+# must never be fatal or noisy. To silence the chime entirely, point
+# AGENT_TINK_PLAYER at "true".
+
+set -u
+
+# --- pick the sound file -----------------------------------------------------
+# First readable hit wins. macOS Tink first (the original sound); then the
+# freedesktop/GNOME/ALSA chimes that ship on most Linux desktops. All of these
+# formats are handled by the players preferred below, so file/player mismatch
+# is unlikely in practice.
+pick_sound() {
+    [ -n "${AGENT_TINK_SOUND:-}" ] && { printf '%s' "$AGENT_TINK_SOUND"; return; }
+    local f
+    for f in \
+        "/System/Library/Sounds/Tink.aiff" \
+        "/usr/share/sounds/freedesktop/stereo/complete.oga" \
+        "/usr/share/sounds/freedesktop/stereo/bell.oga" \
+        "/usr/share/sounds/freedesktop/stereo/message.oga" \
+        "/usr/share/sounds/gnome/default/alerts/glass.ogg" \
+        "/usr/share/sounds/alsa/Front_Center.wav"
+    do
+        [ -r "$f" ] && { printf '%s' "$f"; return; }
+    done
+}
+
+# --- pick the player ---------------------------------------------------------
+# Preference order; first one on PATH wins. macOS ships afplay; Linux desktops
+# usually have pw-play (PipeWire) or paplay (PulseAudio), with ffplay/sox/vlc as
+# broad ogg/wav-capable fallbacks. mpg123/aplay are last because they are
+# format-narrow (mp3-only / wav-only) and may not match the chosen sound.
+pick_player() {
+    [ -n "${AGENT_TINK_PLAYER:-}" ] && { printf '%s' "$AGENT_TINK_PLAYER"; return; }
+    local p
+    for p in afplay pw-play paplay ffplay play mpg123 aplay cvlc; do
+        command -v "$p" >/dev/null 2>&1 && { printf '%s' "$p"; return; }
+    done
+}
+
+sound="$(pick_sound)"
+player="$(pick_player)"
+[ -n "$sound" ] && [ -r "$sound" ] || exit 0
+command -v "${player%% *}" >/dev/null 2>&1 || exit 0
+
+# Each player needs its own "play once, no UI, quiet, then exit" incantation.
+# Keyed on the basename so an absolute path in AGENT_TINK_PLAYER still matches.
+case "${player##*/}" in
+    afplay)          exec "$player" "$sound" ;;
+    pw-play|paplay)  exec "$player" "$sound" ;;
+    ffplay)          exec "$player" -nodisp -autoexit -loglevel quiet "$sound" ;;
+    play)            exec "$player" -q "$sound" ;;                 # sox
+    mpg123)          exec "$player" -q "$sound" ;;
+    aplay)           exec "$player" -q "$sound" ;;                 # WAV/raw only
+    cvlc|vlc)        exec "$player" --intf dummy --play-and-exit -q "$sound" ;;
+    *)               exec "$player" "$sound" ;;                    # custom: <player> <file>
+esac

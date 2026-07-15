@@ -1,0 +1,186 @@
+# tmux-agent-tabs
+
+Status markers on your tmux window tabs for coding-agent sessions — Claude Code,
+[pi](https://github.com/earendil-works), and [Grok Build](https://grok.x.ai) —
+plus an optional subscription usage readout.
+
+When a session is working you get a spinner; when it needs you, `?` or `e` or an
+unread `●` so you can jump straight to it.
+
+```
+  ⠙ my-project   ● other-tab   ? needs-you   plain-shell
+                                    claude: 73% ⟳1h42m  grok: 2% ⟳16d
+```
+
+## Install (TPM)
+
+Add to your tmux config (`~/.config/tmux/tmux.conf` or `~/.tmux.conf`):
+
+```tmux
+set -g @plugin 'jhickner/tmux-agent-tabs'
+# or a local checkout:
+# set -g @plugin '/path/to/tmux-agent-tabs'
+```
+
+Then put the placeholders in *your* format strings — the plugin only substitutes
+them in place:
+
+```tmux
+set -g window-status-format         ' #{agent_tab_icon}#{window_name}#[default] '
+set -g window-status-current-format ' #{agent_tab_icon}#{window_name} #F #[default]'
+set -g status-right                 '#{agent_usage} '
+```
+
+Reload (`prefix + I` to install, then reload the config). The plugin sets
+`status-interval 1` so the spinner animates (opt out with
+`@agent_tabs_status_interval 'off'`).
+
+### Options
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `@agent_tabs_next_key` | `M-a` | Jump to next window wanting attention (`●` / `?` / `e`). Set `off` to disable. |
+| `@agent_tabs_next_prefix` | (unset) | Set to `on` to require the tmux prefix for that key. |
+| `@agent_tabs_status_interval` | (on) | Set to `off` to leave `status-interval` alone. |
+
+### Spinner style
+
+```tmux
+set-environment -g TABICON_SPINNER quad   # claude | braille | quad | quad-heavy | ascii
+```
+
+### Finish chime
+
+When a background tab finishes a turn, `scripts/tink` plays a short system sound
+(macOS Tink, or a freedesktop chime on Linux). Override or silence:
+
+```tmux
+set-environment -g AGENT_TINK_PLAYER true          # silence
+# set-environment -g AGENT_TINK_SOUND /path/to.aiff
+# set-environment -g AGENT_TINK_PLAYER afplay
+```
+
+### Without TPM
+
+```tmux
+set -g status-interval 1
+set -g window-status-format         ' #( /path/to/tmux-agent-tabs/scripts/tab-icon #{window_id})#{window_name}#[default] '
+set -g window-status-current-format ' #( /path/to/tmux-agent-tabs/scripts/tab-icon #{window_id})#{window_name} #F #[default]'
+set -g status-right                 '#( /path/to/tmux-agent-tabs/scripts/usage) '
+bind -n M-a run-shell '/path/to/tmux-agent-tabs/scripts/next-dot'
+```
+
+## Tab markers
+
+| Marker | Meaning |
+|--------|---------|
+| spinner | working |
+| `?` | needs permission / waiting on you |
+| `e` | errored |
+| `●` | finished while you were away (unread) |
+| (none) | finished and seen, or not an agent window |
+
+Colors: working tint, red for `?`/`e`, gold for the unread dot. The fg style is
+left open through `#{window_name}` — put `#[default]` after the span you want
+colored.
+
+Under the hood a single background refresher rebuilds a shared cache once a
+second; each tab is a pure cache read. Architecture details live in the header
+of `scripts/tab-icon`.
+
+### Agents
+
+**Claude Code** — joins `~/.claude/sessions/*.json` with refined status from the
+lifecycle hook (below). Handles Claude's background-spare turn handoff so the
+tab keeps spinning while a spare works.
+
+**pi** — no registry of its own; install `hooks/pi-hook.ts` as a pi extension so
+each session writes a self-contained status file. Same tab markers (no
+needs-permission — pi doesn't expose that signal).
+
+**Grok Build** — reads `~/.grok/active_sessions.json` and derives status from
+session `events.jsonl` (needs `jq` for the roster; soft-skips if missing). Also
+treats open plan-approval / question waits as `?`.
+
+## Usage readout (Claude + Grok)
+
+`#{agent_usage}` prints a labeled percent and reset countdown for each provider
+that currently has an open session:
+
+```
+claude: 73% ⟳1h42m  grok: 2% ⟳16d
+```
+
+| Provider | Shown when | Metric | Auth |
+|----------|------------|--------|------|
+| Claude | live pid in `~/.claude/sessions/` | 5-hour window (same as Claude `/usage`) | Keychain `Claude Code-credentials` (or `~/.claude/.credentials.json`) |
+| Grok | live pid in `~/.grok/active_sessions.json` | monthly credits (`used` / `monthlyLimit`) | `~/.grok/auth.json` OIDC token |
+
+If only one agent is open, only that label appears. Free / API-key Claude auth
+hides Claude; missing Grok login hides Grok.
+
+Polls are timid: never on startup (startup delay first), only while some session
+is working **and** that provider has an open session, at most every few minutes,
+with independent exponential backoff per provider.
+
+## Hooks (Claude + pi)
+
+Tab icons work for Grok with no install. Claude and pi need a small hook so
+refined status reaches the plugin.
+
+### Claude Code
+
+Point each lifecycle event at the plugin hook (paths via the TPM install or your
+checkout):
+
+```json
+"hooks": {
+  "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 ~/.config/tmux/plugins/tmux-agent-tabs/hooks/hook.py" }] }],
+  "Notification": [{ "matcher": "", "hooks": [{ "type": "command", "command": "python3 ~/.config/tmux/plugins/tmux-agent-tabs/hooks/hook.py" }] }],
+  "Stop":         [{ "hooks": [{ "type": "command", "command": "python3 ~/.config/tmux/plugins/tmux-agent-tabs/hooks/hook.py" }] }],
+  "StopFailure":  [{ "hooks": [{ "type": "command", "command": "python3 ~/.config/tmux/plugins/tmux-agent-tabs/hooks/hook.py" }] }],
+  "SessionEnd":   [{ "hooks": [{ "type": "command", "command": "python3 ~/.config/tmux/plugins/tmux-agent-tabs/hooks/hook.py" }] }]
+}
+```
+
+Stdlib only; always exits 0 so it never disrupts a turn. Writes
+`<state_dir>/state/<sessionId>.json`.
+
+### pi
+
+```sh
+cp hooks/pi-hook.ts ~/.pi/agent/extensions/   # or symlink
+```
+
+pi auto-discovers `*.ts` there. Writes `<state_dir>/agents/<pid>.json`.
+
+## State directory
+
+Plugin-owned runtime data lives under your tmux config tree:
+
+| Preference | Path |
+|------------|------|
+| override | `$AGENT_TABS_STATE_DIR` |
+| if `~/.config/tmux` exists | `~/.config/tmux/tmux-agent-tabs/` |
+| else if `~/.tmux` exists | `~/.tmux/tmux-agent-tabs/` |
+| else | `~/.config/tmux/tmux-agent-tabs/` |
+
+Contents: `state/`, `agents/`, `tabicons.cache`, `usage.cache`,
+`grok-usage.cache`, locks.
+
+External inputs (not moved): Claude's `~/.claude/sessions/`, Grok under
+`~/.grok/` (including `active_sessions.json` and `auth.json`), Claude OAuth
+credentials.
+
+## Requirements
+
+- tmux
+- bash
+- `curl` (usage bar only)
+- `jq` (Grok roster only; optional)
+- Python 3 (Claude hook only)
+- Node (pi runtime; pi-hook is TypeScript for pi's loader)
+
+## License
+
+MIT — see [LICENSE.md](LICENSE.md).

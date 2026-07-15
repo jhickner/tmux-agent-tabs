@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+#
+# next-dot — switch the tmux client to the next window that wants your
+# attention: a finished-while-away session (the ● dot), one blocked on a
+# permission prompt (?), or one that errored (e) — the same markers
+# tab-icon paints on the tab. Cycles in window order and wraps; a no-op
+# when nothing is flagged. (Actively "working" tabs are skipped — they are not
+# waiting on you.)
+#
+# Bound automatically by the plugin (see @agent_tabs_next_key in agent-tabs.tmux);
+# to bind by hand instead:
+#     bind -n M-a run-shell '/path/to/tmux-agent-tabs/scripts/next-dot'
+# Visiting a window clears its dot on tab-icon's next rebuild, so
+# repeated presses walk through every waiting tab and then stop.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
+# shellcheck source=paths.sh
+. "$SCRIPT_DIR/paths.sh"
+
+[ -n "$TMUX" ] || exit 0
+cache="$(agent_tabs_state_dir)/tabicons.cache"
+[ -f "$cache" ] || exit 0
+
+# Flagged windows, one #{window_id} per line. Cache lines are
+# "wid<TAB>status<TAB>unread"; line 1 is a bare build timestamp (no tab), which
+# the field test skips. Attention = finished-unread OR needs-permission OR
+# errored, mirroring the ●/?/e tab glyphs.
+flagged=$(awk -F'\t' '
+    ($2=="finished" && $3==1) || $2=="needs-permission" || $2=="errored" {print $1}
+' "$cache")
+[ -n "$flagged" ] || exit 0
+
+cur=$(tmux display-message -p '#{window_id}')
+
+# tmux's own all-sessions window order gives each window a stable rank; pick the
+# first flagged window ranked after the current one, else wrap to the first.
+target=$(tmux list-windows -a -F '#{window_id}' | awk -v cur="$cur" -v flagged="$flagged" '
+    BEGIN{ n=split(flagged, d, "\n"); for(i=1;i<=n;i++) isflag[d[i]]=1 }
+    { ord[NR]=$0; if($0==cur) currank=NR }
+    END{
+        wrap="";
+        for(r=1;r<=NR;r++){
+            w=ord[r];
+            if(!(w in isflag)) continue;
+            if(wrap=="") wrap=w;              # first flagged overall, for wraparound
+            if(currank!="" && r>currank){ print w; exit }
+        }
+        print wrap;                            # nothing after cur → wrap (or lone flag)
+    }')
+[ -n "$target" ] || exit 0
+
+# Resolve the window id to session:index and move the client there — select-window
+# alone can't cross sessions, so switch the client first.
+read -r sess idx < <(tmux list-windows -a -F '#{window_id} #{session_name} #{window_index}' \
+    | awk -v t="$target" '$1==t{print $2, $3; exit}')
+[ -n "$sess" ] || exit 0
+tmux switch-client -t "$sess"
+tmux select-window -t "$sess:$idx"

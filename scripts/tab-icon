@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+#
+# tab-icon <window_id>          (reader — one per tmux window)
+# tab-icon --refresh            (builder — one shared background loop)
+#
+# tmux status hook: prints the status marker for an agent session window as
+# "<icon> ", or nothing at all for a window that holds no session — so
+# non-session tabs render their name untouched. Wire it into
+# window-status-format (see README); one script serves every tab because tmux
+# passes each window's own #{window_id}.
+#
+#   ·✻✽…  working (animated spinner, advances once per second; style set by
+#          $TABICON_SPINNER: "claude" asterisks (default), "braille" bars,
+#          "quad" an orbiting corner block, "quad-heavy" an orbiting empty
+#          corner, "ascii" the classic |/-\ )
+#   ?      needs-permission
+#   e      errored
+#   ●      finished since you last looked at that tab ("unread" dot)
+#   (none) finished-and-seen / not a session  -> tab left alone
+#
+# Color carries through #{window_name}; user's #[default] caps it.
+#
+# Architecture — why a background refresher.
+# Every expensive input the status join needs (ps, `tmux list-panes -a`,
+# `tmux list-windows -a`, the session/state/agent json) is GLOBAL: identical for
+# every window, so it should be computed once a second, not once per tab. tmux,
+# though, re-runs this script once per window each status-interval (~18 procs a
+# second here). The old design coordinated those N callers with a per-tick file
+# lock — elect one builder, the rest read the cache — but that election is
+# fragile: under load a rebuild outran the lock's staleness guard, callers stole
+# the lock from a live build and started concurrent ones, each hammering
+# single-threaded tmux until ~100 scripts were stacked against 18 windows.
+#
+# So the build is decoupled from the read. A single long-lived `--refresh`
+# process owns the cache (rebuild, sleep 1, repeat); every per-window invocation
+# is a pure reader that looks up its line and, as a cheap side check, respawns
+# the refresher if it has died. The heavy work now happens exactly once a second
+# regardless of tab count, with no lock race and no herd possible by
+# construction. The refresher is spawned on demand (no launchd/init needed) and
+# reaps itself a few seconds after the tmux server goes away.
+#
+# The unread dot needs memory the spinner doesn't: it fires when a window goes
+# working->finished while you're NOT on it, and clears when you next visit it
+# (it becomes the active window of an attached client). The cache already
+# survives between rebuilds, so it doubles as that memory — each line carries
+# last tick's status and the unread bit.
+#
+# The window->status join: for each live session (Claude registry
+# ~/.claude/sessions/*.json joined to hook state <state_dir>/state/*.json by
+# sessionId) walk its pid up the process tree to a tmux pane, and record that
+# pane's window.
+#
+# Other agents join as "direct status" candidates (no Claude registry/hook merge,
+# no bg-spare fold) — the tab shows the same markers regardless of agent (no
+# per-agent glyph):
+#
+#   · pi  — no roster of its own; each session writes a self-contained
+#           <state_dir>/agents/<pid>.json (record type G).
+#   · Grok Build — already has a live roster at ~/.grok/active_sessions.json
+#           (session_id, pid, cwd). Display status is derived from that
+#           session's events.jsonl (turn_started/ended, permission_*), fed as
+#           record type K. Needs jq for the tiny roster JSON; events are
+#           grepped down to the four edge types then awk'd (no full-log jq).
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
+# shellcheck source=paths.sh
+. "$SCRIPT_DIR/paths.sh"
+
+dir="$(agent_tabs_state_dir)"
+claude_sessions="$(agent_tabs_claude_sessions)"
+mkdir -p "$dir" 2>/dev/null
+cache="$dir/tabicons.cache"
+bells="$dir/tabicons.bells"
+# Singleton guard for the background refresher: an atomically-created dir holding
+# the live refresher's pid. Doubles as the reader's "is a refresher running?"
+# signal (read the pid, kill -0 it) — a long-lived check, not a per-tick race.
+reflock="$dir/tabicons.refresher"
+
+# ---------------------------------------------------------------------------
+# Refresher mode: the one process that rebuilds the cache once a second.
+# ---------------------------------------------------------------------------
+if [ "$1" = "--refresh" ]; then
+    # Claim singleton ownership. mkdir is atomic, so at most one refresher wins
+    # even if a cold start had every tab spawn one at once (the losers exit).
+    # If the lock is already held, defer to a *live* owner and reclaim only a
+    # lock whose pid is dead — never steal from a running refresher.
+    if ! mkdir "$reflock" 2>/dev/null; then
+        read -r other 2>/dev/null < "$reflock/pid"
+        if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then exit 0; fi
+        rm -f "$reflock/pid" 2>/dev/null; rmdir "$reflock" 2>/dev/null
+        mkdir "$reflock" 2>/dev/null || exit 0        # lost the reclaim race
+    fi
+    echo $$ > "$reflock/pid"
+    # Only EXIT releases the lock. A signal must EXIT (not just clean up and
+    # fall back into the loop): a bare `trap cleanup TERM` would delete our own
+    # live lock and then resume looping lockless, letting a reader spawn a
+    # second refresher. `trap exit` routes the signal through the EXIT trap and
+    # actually stops the loop.
+    trap 'rm -f "$reflock/pid" 2>/dev/null; rmdir "$reflock" 2>/dev/null' EXIT
+    trap 'exit' INT TERM
+
+    # Sibling chime script, resolved relative to this script so it works wherever
+    # the plugin is cloned (env override wins). Previously a hardcoded dev path.
+    tink="${AGENT_TINK:-$SCRIPT_DIR/tink}"
+
+    fail=0
+    while :; do
+        # Reap ourselves a few seconds after tmux goes away (logout / server
+        # kill), so an on-demand refresher doesn't linger forever. A live server
+        # with zero windows still succeeds here, so this trips only when the
+        # server is actually gone; a transient hiccup needs 5 in a row to exit.
+        if tmux list-panes -a >/dev/null 2>&1; then fail=0
+        else fail=$((fail + 1)); [ "$fail" -ge 5 ] && exit 0; fi
+
+        now=$(date +%s)
+        # Bell request list, truncated every rebuild: awk appends one line per
+        # window that just went working->finished-while-away (see END). It is left
+        # non-empty only on the transition tick, so a stale list can't replay a
+        # chime, and only the refresher writes it so there is no race.
+        : > "$bells" 2>/dev/null
+        {
+            echo "$now"
+            {
+                ps -eo pid=,ppid= | sed 's/^/P /'
+                tmux list-panes -a -F 'W #{pane_pid} #{window_id}'
+                # printf per file: the JSON has no trailing newline, so a plain
+                # cat/sed would mash every session onto one line.
+                for f in "$claude_sessions"/*.json; do [ -f "$f" ] && printf 'R %s\n' "$(cat "$f")"; done
+                for f in "$dir"/state/*.json;        do [ -f "$f" ] && printf 'S %s\n' "$(cat "$f")"; done
+                # Other-agent (pi) self-contained state: pid + display status.
+                for f in "$dir"/agents/*.json;       do [ -f "$f" ] && printf 'G %s\n' "$(cat "$f")"; done
+                # Grok Build: roster from active_sessions.json; status from the
+                # session's events.jsonl (grep the four edge types, then awk).
+                # Soft-skip without jq so Claude/pi keep working on hosts that
+                # never installed it.
+                grok_active="$HOME/.grok/active_sessions.json"
+                if command -v jq >/dev/null 2>&1 && [ -f "$grok_active" ]; then
+                    while IFS=$'\t' read -r sid pid cwd; do
+                        [ -n "$pid" ] || continue
+                        ev=
+                        for d in "$HOME/.grok/sessions"/*/"$sid"; do
+                            [ -f "$d/events.jsonl" ] && ev="$d/events.jsonl" && break
+                        done
+                        status=finished
+                        if [ -n "$ev" ]; then
+                            # Edge types only (not full phase stream). Also pull
+                            # lines for exit_plan_mode / ask_user_question: those
+                            # block on the user after their tool-run permission
+                            # auto-resolves, so permission_* alone looks "working".
+                            status=$(
+                                grep -F \
+                                    -e '"type":"turn_started"' \
+                                    -e '"type":"turn_ended"' \
+                                    -e '"type":"permission_requested"' \
+                                    -e '"type":"permission_resolved"' \
+                                    -e '"tool_name":"exit_plan_mode"' \
+                                    -e '"tool_name":"ask_user_question"' \
+                                    "$ev" 2>/dev/null \
+                                | awk '
+                                    /turn_started/ {
+                                        st="working"; in_turn=1; user_wait=0; next
+                                    }
+                                    /turn_ended/ {
+                                        in_turn=0; user_wait=0
+                                        if ($0 ~ /"outcome":"error"/) st="errored"
+                                        else st="finished"
+                                        next
+                                    }
+                                    # Plan approval / questions: open until tool_completed
+                                    /tool_started/ && /"tool_name":"exit_plan_mode"/ {
+                                        user_wait=1; st="needs-permission"; next
+                                    }
+                                    /tool_started/ && /"tool_name":"ask_user_question"/ {
+                                        user_wait=1; st="needs-permission"; next
+                                    }
+                                    /tool_completed/ && /"tool_name":"exit_plan_mode"/ {
+                                        user_wait=0
+                                        st = (in_turn ? "working" : "finished"); next
+                                    }
+                                    /tool_completed/ && /"tool_name":"ask_user_question"/ {
+                                        user_wait=0
+                                        st = (in_turn ? "working" : "finished"); next
+                                    }
+                                    /permission_requested/ { st="needs-permission"; next }
+                                    /permission_resolved/ {
+                                        # Keep ? while plan/question wait is open —
+                                        # tool-run permission often resolves in 0ms.
+                                        if (user_wait) { st="needs-permission"; next }
+                                        if (in_turn) st="working"
+                                        next
+                                    }
+                                    END { print (st == "" ? "finished" : st) }
+                                '
+                            ) || status=finished
+                            # Backup if Grok sets the flag without matching tool edges.
+                            if [ -f "${ev%/events.jsonl}/plan_mode.json" ] && \
+                               grep -Fq '"awaiting_plan_approval": true' \
+                                   "${ev%/events.jsonl}/plan_mode.json" 2>/dev/null; then
+                                status=needs-permission
+                            fi
+                        fi
+                        name="${cwd##*/}"; [ -n "$name" ] || name="~"
+                        # Single-line JSON for the existing str()/num() helpers.
+                        printf 'K %s\n' "$(jq -nc \
+                            --argjson pid "$pid" \
+                            --arg status "$status" \
+                            --arg name "$name" \
+                            --arg cwd "$cwd" \
+                            '{pid:$pid,status:$status,name:$name,cwd:$cwd}')"
+                    done < <(jq -r '.[] | [.session_id, (.pid|tostring), .cwd] | @tsv' "$grok_active" 2>/dev/null)
+                fi
+                # Prior cache (minus its timestamp line) = last tick's status per
+                # window, for spotting a working->idle transition. Plus which
+                # windows you're looking at (active in an attached client).
+                [ -f "$cache" ] && sed '1d; s/^/C /' "$cache"
+                tmux list-windows -a -F 'A #{window_id} #{window_active} #{session_attached}'
+            } | awk -v now_ms="${now}000" -v bells="$bells" '
+                function str(s, key,   v){ if(match(s, "\"" key "\"[ ]*:[ ]*\"[^\"]*\"")){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*"/,"",v); sub(/"$/,"",v); return v } return "" }
+                function num(s, key,   v){ if(match(s, "\"" key "\"[ ]*:[ ]*-?[0-9.]+")){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); return v } return "" }
+                # display_status(): the hook status wins unless the registry is
+                # freshly "busy" (registry busy only loses to a strictly newer
+                # hook event). Mirrors monitor.c so the icon matches the monitor.
+                function disp(rs,rms,hs,hms,hev,   rb,rw,hook_ok){
+                    # +0 forces numeric compares: num() returns strings, and
+                    # number-vs-string compares lexically in awk ("1.78e+12" <
+                    # "178341..."), which silently breaks the freshness test.
+                    # "shell" = the CLI is blocked on a Bash tool it launched
+                    # (reported on the bg spare running the turn); active work,
+                    # same as "busy". Without it the spinner drops during shells.
+                    rb=(rs=="busy" || rs=="shell"); rw=(rs=="waiting");
+                    # Trust the hook flavor only when it is at least as fresh as the
+                    # registry status. Otherwise a stale hook overrides a newer
+                    # registry: ESC-ing a prompt updates the registry (waiting->idle)
+                    # but fires no hook, so a left-behind needs-permission would keep
+                    # showing ? forever. Registry busy/waiting/idle is authoritative
+                    # for what the session is doing; the hook only refines it.
+                    hook_ok=(hms+0>0 && (rms+0==0 || hms+0>=rms+0));
+                    if(hs!="" && hook_ok){
+                        if(hs=="needs-permission") return "needs-permission";
+                        if(hs=="errored")          return "errored";
+                        if(hs=="finished")         return "finished";
+                        # A Notification means Claude is waiting on you, never active
+                        # work; older hook.py wrote status "working" for it.
+                        if(hev=="Notification")    return "finished";
+                    }
+                    if(rb) return "working";
+                    if(rw) return "needs-permission";   # registry "waiting" = blocked on you
+                    return "finished";
+                }
+                BEGIN{ ord["needs-permission"]=3; ord["errored"]=2; ord["working"]=1; ord["finished"]=0;
+                       nc=0; STALE=86400000 }   # STALE: 24h in ms, matches monitor.c
+                $1=="P"{ parent[$2]=$3; next }
+                $1=="W"{ panewin[$2]=$3; next }
+                $1=="C"{ prevst[$2]=$3; prevun[$2]=$4; next }
+                $1=="A"{ if($3=="1" && $4+0>=1) active[$2]=1; next }
+                # Each live registry entry is a candidate. Claude adopts a bg "spare"
+                # to run turns while the interactive frontend freezes; they share
+                # cwd (but NOT name — see the merge in END). Keep both (drop only
+                # true subagents: kind=bg WITH an agent field) and fold them
+                # together in END, same as collect_rows.
+                $1=="R"{ l=$0; sub(/^R /,"",l); sid=str(l,"sessionId"); if(sid=="") next;
+                         kind=str(l,"kind"); if(kind=="bg" && str(l,"agent")!="") next;
+                         rpid=num(l,"pid");
+                         upd=num(l,"updatedAt"); su=num(l,"statusUpdatedAt");
+                         any=(upd!=""?upd+0:(su==""?0:su+0));
+                         # STALE drops abandoned registry files, but an
+                         # interactive frontend STOPS updating its own file the
+                         # instant it delegates to a bg worker (it "freezes"), so
+                         # a long-lived frontend ages past STALE while the process
+                         # is still alive and holding the pane. Never prune an
+                         # entry whose pid is still running (present in the ps
+                         # snapshot), else the window loses its anchor and blanks.
+                         alive=(rpid!="" && (rpid in parent));
+                         if(any>0 && now_ms+0-any > STALE && !alive) next;
+                         n=++nc; idx[sid]=n;
+                         c_pid[n]=rpid; c_bg[n]=(kind=="bg");
+                         c_name[n]=str(l,"name"); c_cwd[n]=str(l,"cwd");
+                         c_rst[n]=str(l,"status"); c_rms[n]=(su==""?0:su);
+                         c_any[n]=any; next }
+                $1=="S"{ l=$0; sub(/^S /,"",l); sid=str(l,"session_id"); i=idx[sid];
+                         if(i=="") next;                       # hook without a live registry entry
+                         c_hst[i]=str(l,"status"); c_hev[i]=str(l,"last_event");
+                         ts=num(l,"ts"); c_hms[i]=(ts==""?0:ts*1000); next }
+                # Direct-status candidates (no registry-join, no bg-spare merge):
+                # status is already final in c_pist. G = pi agents/*.json; K = Grok
+                # Build (roster + derived events status, emitted by the shell above).
+                $1=="G"{ l=$0; sub(/^G /,"",l);
+                         ts=num(l,"ts"); tms=(ts==""?0:ts*1000);
+                         if(tms>0 && now_ms+0-tms > STALE) next;
+                         n=++nc; c_pid[n]=num(l,"pid"); c_bg[n]=0; c_direct[n]=1;
+                         c_name[n]=str(l,"name"); c_cwd[n]=str(l,"cwd");
+                         c_pist[n]=str(l,"status"); next }
+                $1=="K"{ l=$0; sub(/^K /,"",l);
+                         n=++nc; c_pid[n]=num(l,"pid"); c_bg[n]=0; c_direct[n]=1;
+                         c_name[n]=str(l,"name"); c_cwd[n]=str(l,"cwd");
+                         c_pist[n]=str(l,"status"); next }
+                END{
+                    # fresh_ms per candidate = most recent registry/hook activity.
+                    for(n=1;n<=nc;n++){ f=c_any[n]; if(c_hms[n]+0>f) f=c_hms[n]+0; c_fresh[n]=f }
+
+                    # Count interactive frontends per cwd. A frontend and its
+                    # detached bg worker share ONLY cwd (no pid or id link, and
+                    # disjoint process trees), so a same-cwd worker is
+                    # unambiguously ours only when this is the sole frontend in
+                    # that cwd; with two we cannot tell whose worker is whose and
+                    # must not guess (it would cross their statuses).
+                    # Direct-status agents (pi/Grok) are not Claude frontends.
+                    for(n=1;n<=nc;n++) if(!c_bg[n] && !c_direct[n] && c_cwd[n]!="") fecount[c_cwd[n]]++;
+
+                    # A candidate whose pid maps to a tmux window is an anchor: the
+                    # interactive frontend holds the pane, bg spares are detached and
+                    # never anchor. Take live status from the freshest bg worker
+                    # sharing the frontend cwd, so a frozen frontend no longer
+                    # hides the real status.
+                    for(a=1;a<=nc;a++){
+                        if(c_bg[a]) continue;
+                        cur=c_pid[a]; wid="";
+                        for(h=0; h<25 && cur+0>1; h++){
+                            if(cur in panewin){ wid=panewin[cur]; break }
+                            if(cur in parent) cur=parent[cur]; else break;
+                        }
+                        if(wid=="") continue;               # dead/exited or no pane
+                        if(c_direct[a]){                    # pi/Grok: status already final
+                            st=c_pist[a];
+                        } else {
+                            # A frozen frontend stops updating its own file once it
+                            # delegates to a bg worker, so take live status from the
+                            # freshest same-cwd worker — but ONLY when this is the
+                            # sole frontend in the cwd (fecount above), else two
+                            # frontends would both grab it. Name is not used: a
+                            # frozen frontend keeps an old title while the worker
+                            # name tracks the current task, so they diverge.
+                            src=a;
+                            if(c_cwd[a]!="" && fecount[c_cwd[a]]==1)
+                                for(j=1;j<=nc;j++){
+                                    if(!c_bg[j] || c_cwd[j]!=c_cwd[a]) continue;
+                                    if(c_fresh[j]>c_fresh[src]) src=j;
+                                }
+                            st=disp(c_rst[src],c_rms[src],c_hst[src],c_hms[src],c_hev[src]);
+                        }
+                        # A window may hold several sessions (splits): keep the
+                        # most attention-worthy status for its one tab.
+                        if(!(wid in seen) || ord[st]>ord[bst[wid]]){ seen[wid]=1; bst[wid]=st }
+                    }
+                    for(w in seen){
+                        cur=bst[w];
+                        # Unread only means "went idle since you last looked", so
+                        # it applies to a finished tab you are not currently on.
+                        if(active[w] || cur!="finished")      un=0;
+                        else if(!(w in prevst))               un=0;   # first sighting: never retro-flag
+                        else if(prevst[w]!="finished"){       un=1; print w >> bells }   # working/etc -> finished while away; chime once on this edge
+                        else                                  un=(prevun[w]==""?0:prevun[w]);  # persist until visited
+                        print w"\t"cur"\t"un;
+                    }
+                }
+            '
+        } > "$cache.tmp" 2>/dev/null && mv -f "$cache.tmp" "$cache" && {
+            # One Tink for a background tab that just finished a turn — the same
+            # working->finished-while-away edge that lights the unread dot, so it
+            # fires once per completion, not per tab and not every status tick.
+            # Detached with its own fds so afplay never stalls the loop; `trap -`
+            # keeps the subshell's exit from firing the refresher's cleanup trap
+            # (which would delete our live lock).
+            [ -s "$bells" ] && ( trap - EXIT INT TERM; "$tink" >/dev/null 2>&1 & )
+        }
+        sleep 1
+    done
+fi
+
+# ---------------------------------------------------------------------------
+# Reader mode: one invocation per tmux window, every status-interval.
+# ---------------------------------------------------------------------------
+win="$1"
+[ -n "$win" ] || exit 0
+[ -n "$TMUX" ] || exit 0
+
+now=$(date +%s)
+
+# Fixed to colors.h default theme.
+COLOR_WORKING='#3d8fd1'
+COLOR_ALERT='#c94922'
+#COLOR_DOT='#3d8fd1'
+COLOR_DOT='#ac9739'
+
+# Working-spinner style: "claude" is Claude Code's own pulsing-asterisk sequence,
+# "braille" the spinning bar, "quad" a corner block orbiting the cell,
+# "quad-heavy" a full block with its empty corner orbiting, "ascii" the classic
+# |/-\ teletype spinner. Override per-session via the environment (e.g. tmux
+# set-environment -g TABICON_SPINNER quad). Any frame count works; the phase is
+# now%<frames> so cycle length just follows the array length.
+SPINNER="${TABICON_SPINNER:-claude}"
+
+# Ensure the shared refresher is alive, else start it detached and move on.
+# Steady state is two builtins (read + kill -0) and no fork; only a dead/missing
+# refresher costs a spawn. The subshell reparents it away from this short-lived
+# render process, and </dev/null plus >/dev/null frees tmux's status pipe so the
+# background loop can't stall rendering. The --refresh side is singleton-guarded,
+# so a cold-start burst of spawns collapses to one survivor.
+read -r rpid 2>/dev/null < "$reflock/pid"
+if [ -z "$rpid" ] || ! kill -0 "$rpid" 2>/dev/null; then
+    ( "$0" --refresh >/dev/null 2>&1 </dev/null & )
+fi
+
+# Pure in-process cache read — no fork (the old per-window awk ran once per tab
+# every second). Cache lines are "wid<TAB>status<TAB>unread"; the leading
+# build-time line has no tab, so its lone field never matches a window id.
+status=; unread=
+if [ -r "$cache" ]; then
+    while IFS=$'\t' read -r w st un; do
+        [ "$w" = "$win" ] && { status=$st; unread=$un; break; }
+    done < "$cache"
+fi
+
+case "$status" in
+    working)
+        case "$SPINNER" in
+            braille)    frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) ;;
+            quad)       frames=(▘ ▝ ▗ ▖) ;;       # single corner block orbiting clockwise
+            quad-heavy) frames=(▟ ▙ ▛ ▜) ;;       # full block with the empty corner orbiting clockwise
+            ascii)      frames=('|' '/' '-' '\') ;;   # classic teletype spinner
+            *)          frames=(· ✻ ✽ ✶ ✳ ✢) ;;   # claude: Claude Code's spinner
+        esac
+        printf '#[fg=%s]%s ' "$COLOR_WORKING" "${frames[$(( now % ${#frames[@]} ))]}" ;;
+    needs-permission) printf '#[fg=%s]? ' "$COLOR_ALERT" ;;
+    errored)          printf '#[fg=%s]e ' "$COLOR_ALERT" ;;
+    finished)         [ "$unread" = 1 ] && printf '#[fg=%s]● ' "$COLOR_DOT" ;;   # went idle since you last looked
+    *)                : ;;   # finished-and-seen / no session: leave the tab bare (default color)
+esac
