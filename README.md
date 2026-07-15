@@ -42,6 +42,22 @@ Reload (`prefix + I` to install, then reload the config). The plugin sets
 | `@agent_tabs_next_key` | `M-a` | Jump to next window wanting attention (`●` / `?` / `e`). Set `off` to disable. |
 | `@agent_tabs_next_prefix` | (unset) | Set to `on` to require the tmux prefix for that key. |
 | `@agent_tabs_status_interval` | (on) | Set to `off` to leave `status-interval` alone. |
+| `@agent_tabs_color_working` | `#3d8fd1` | Spinner / working marker color. |
+| `@agent_tabs_color_needs_permission` | `#c94922` | `?` marker color. |
+| `@agent_tabs_color_errored` | `#c94922` | `e` marker color. |
+| `@agent_tabs_color_unread` | `#ac9739` | Unread `●` marker color. |
+
+Color values are anything tmux accepts in `#[fg=...]` (`#rrggbb`, `colour114`,
+`red`, …). Env vars also work (and win if both are set):
+`TABICON_COLOR_WORKING`, `TABICON_COLOR_NEEDS_PERMISSION`,
+`TABICON_COLOR_ERRORED`, `TABICON_COLOR_UNREAD`.
+
+```tmux
+set -g @agent_tabs_color_working          '#7aa2f7'
+set -g @agent_tabs_color_needs_permission  '#f7768e'
+set -g @agent_tabs_color_errored           '#ff9e64'
+set -g @agent_tabs_color_unread            '#e0af68'
+```
 
 ### Spinner style
 
@@ -80,9 +96,9 @@ bind -n M-a run-shell '/path/to/tmux-agent-tabs/scripts/next-dot'
 | `●` | finished while you were away (unread) |
 | (none) | finished and seen, or not an agent window |
 
-Colors: working tint, red for `?`/`e`, gold for the unread dot. The fg style is
-left open through `#{window_name}` — put `#[default]` after the span you want
-colored.
+Default colors: blue working tint, red for `?`/`e`, gold for the unread dot
+(overridable — see Options). The fg style is left open through `#{window_name}`
+— put `#[default]` after the span you want colored.
 
 Under the hood a single background refresher rebuilds a shared cache once a
 second; each tab is a pure cache read. Architecture details live in the header

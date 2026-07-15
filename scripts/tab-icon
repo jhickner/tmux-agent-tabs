@@ -376,11 +376,34 @@ win="$1"
 
 now=$(date +%s)
 
-# Fixed to colors.h default theme.
-COLOR_WORKING='#3d8fd1'
-COLOR_ALERT='#c94922'
-#COLOR_DOT='#3d8fd1'
-COLOR_DOT='#ac9739'
+# Per-state colors (fg for the marker; carries through #{window_name} until
+# #[default]). Defaults match the old hard-coded palette. Override with tmux
+# options (preferred) or env vars:
+#
+#   set -g @agent_tabs_color_working          '#3d8fd1'
+#   set -g @agent_tabs_color_needs_permission '#c94922'
+#   set -g @agent_tabs_color_errored          '#c94922'
+#   set -g @agent_tabs_color_unread           '#ac9739'
+#
+#   set-environment -g TABICON_COLOR_WORKING          '#3d8fd1'
+#   set-environment -g TABICON_COLOR_NEEDS_PERMISSION '#c94922'
+#   set-environment -g TABICON_COLOR_ERRORED          '#c94922'
+#   set-environment -g TABICON_COLOR_UNREAD           '#ac9739'
+#
+# Env wins over the @ option when both are set (handy for one-off tweaks).
+# Values are anything tmux accepts in #[fg=...]: #rrggbb, colourN, named colors.
+_tabicon_color() {
+    # $1 = env name, $2 = @option name, $3 = default
+    local env_name=$1 opt=$2 default=$3 v
+    v="${!env_name}"
+    [ -n "$v" ] || v=$(tmux show-option -gqv "$opt" 2>/dev/null)
+    [ -n "$v" ] || v=$default
+    printf '%s' "$v"
+}
+COLOR_WORKING=$(_tabicon_color TABICON_COLOR_WORKING           @agent_tabs_color_working          '#3d8fd1')
+COLOR_PERMISSION=$(_tabicon_color TABICON_COLOR_NEEDS_PERMISSION @agent_tabs_color_needs_permission '#c94922')
+COLOR_ERRORED=$(_tabicon_color TABICON_COLOR_ERRORED           @agent_tabs_color_errored          '#c94922')
+COLOR_UNREAD=$(_tabicon_color TABICON_COLOR_UNREAD            @agent_tabs_color_unread           '#ac9739')
 
 # Working-spinner style: "claude" is Claude Code's own pulsing-asterisk sequence,
 # "braille" the spinning bar, "quad" a corner block orbiting the cell,
@@ -421,8 +444,8 @@ case "$status" in
             *)          frames=(· ✻ ✽ ✶ ✳ ✢) ;;   # claude: Claude Code's spinner
         esac
         printf '#[fg=%s]%s ' "$COLOR_WORKING" "${frames[$(( now % ${#frames[@]} ))]}" ;;
-    needs-permission) printf '#[fg=%s]? ' "$COLOR_ALERT" ;;
-    errored)          printf '#[fg=%s]e ' "$COLOR_ALERT" ;;
-    finished)         [ "$unread" = 1 ] && printf '#[fg=%s]● ' "$COLOR_DOT" ;;   # went idle since you last looked
+    needs-permission) printf '#[fg=%s]? ' "$COLOR_PERMISSION" ;;
+    errored)          printf '#[fg=%s]e ' "$COLOR_ERRORED" ;;
+    finished)         [ "$unread" = 1 ] && printf '#[fg=%s]● ' "$COLOR_UNREAD" ;;   # went idle since you last looked
     *)                : ;;   # finished-and-seen / no session: leave the tab bare (default color)
 esac

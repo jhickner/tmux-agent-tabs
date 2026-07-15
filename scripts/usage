@@ -5,7 +5,7 @@
 # Prints compact labeled percent + reset countdown for each provider that
 # currently has an open session:
 #
-#     claude: 73% ⟳1h42m  grok: 2% ⟳16d
+#     claude: 73% ⟳ 1h42m  grok: 2% ⟳ 16d
 #
 # Only Claude usage is shown when a Claude Code session is open; only Grok when
 # a Grok Build session is open. No progress bar — just the label, percent, and
@@ -319,7 +319,7 @@ refresh_provider() {
     fi
 }
 
-# Render one segment: "label: N% ⟳XhYm". Empty string if not showable.
+# Render one segment: "label: N% ⟳ XhYm". Empty string if not showable.
 # Uses: subbed has_data pct resets_epoch; $1=label
 render_segment() {
     local label=$1 col rc diff h m d
@@ -336,7 +336,8 @@ render_segment() {
         if ((d>0)); then rc="${d}d"; ((h>0)) && rc="${rc}${h}h"
         elif ((h>0)); then rc="${h}h${m}m"
         else rc="${m}m"; fi
-        printf ' #[fg=colour244]⟳%s' "$rc"
+        # Space after ⟳: it's a double-width glyph and otherwise collides with the countdown.
+        printf ' #[fg=colour244]⟳ %s' "$rc"
     fi
 }
 

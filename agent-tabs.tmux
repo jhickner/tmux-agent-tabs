@@ -27,6 +27,12 @@
 # It also binds a key that jumps to the next window wanting attention (●/?/e):
 #   set -g @agent_tabs_next_key    'M-a'   default; any tmux key, or 'off'
 #   set -g @agent_tabs_next_prefix 'on'    require the prefix (default: no prefix)
+#
+# Marker colors (anything valid in #[fg=...]; empty = built-in default):
+#   set -g @agent_tabs_color_working          '#3d8fd1'
+#   set -g @agent_tabs_color_needs_permission '#c94922'
+#   set -g @agent_tabs_color_errored          '#c94922'
+#   set -g @agent_tabs_color_unread           '#ac9739'
 
 CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)"
 
