@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # agent-tabs.tmux — TPM entrypoint for tmux-agent-tabs
-# (tab icons, Claude/Grok usage, next-attention key).
+# (tab icons, Claude/Codex/Grok usage, next-attention key).
 #
 # Install with the Tmux Plugin Manager (https://github.com/tmux-plugins/tpm):
 #
@@ -19,7 +19,7 @@
 #     set -g status-right                 '#{agent_usage} '
 #
 # #{agent_tab_icon} -> per-window session marker (spinner / ? / e / unread dot)
-# #{agent_usage}    -> Claude/Grok usage percents (only for open sessions)
+# #{agent_usage}    -> Claude/Codex/Grok usage percents (only for open sessions)
 #
 # The spinner and usage countdown need a ~1s refresh, so the plugin sets
 # status-interval to 1 unless you opt out with:  set -g @agent_tabs_status_interval 'off'

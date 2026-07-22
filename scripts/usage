@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
-# usage — Claude + Grok subscription usage for tmux status-right
+# usage — Claude + Codex + Grok subscription usage for tmux status-right
 #
 # Prints each provider as its mark, then percent + reset countdown, for every
 # provider that currently has an open session:
 #
-#     ✻ 73% ⟳ 1h42m  𝕏 2% ⟳ 3d20h
+#     ✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝕏 2% ⟳ 3d20h
 #
-# Only Claude usage is shown when a Claude Code session is open; only Grok when
-# a Grok Build session is open. No progress bar — just the mark, percent, and
-# countdown (5-hour window for Claude, weekly credits pool for Grok).
+# A provider is shown only while one of its sessions is open. No progress bar —
+# just the mark, percent, and countdown (5-hour window for Claude, Codex's
+# primary rate-limit window, and the weekly credits pool for Grok).
 #
 # Wire it into status-right (see README). tmux reruns status-right every
 # status-interval (1s), so this script must be cheap: it RENDERS from caches
@@ -91,6 +91,36 @@ grok_open() {
         [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
     done < <(sed -n 's/.*"pid"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p' "$f")
     return 1
+}
+
+# Open Codex session and its newest locally-recorded primary quota. The Codex
+# lifecycle hook writes these fields from token_count events already present in
+# the session transcript, so rendering needs no credential and no network call.
+# Sets codex_pct/codex_reset/codex_has_data as a side effect.
+codex_open() {
+    local f row pid p r uts newest=0 found=0
+    codex_pct=0 codex_reset=0 codex_has_data=0
+    [ -d "$dir/agents" ] || return 1
+    for f in "$dir"/agents/*.json; do
+        [ -f "$f" ] || continue
+        row=$(awk '
+            function str(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*\"[^\"]*\"")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*\"/,"",v);sub(/\"$/,"",v);return v}return ""}
+            function num(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*-?[0-9.]+")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*/,"",v);return v}return ""}
+            {s=s $0} END{if(str(s,"agent")=="codex") print num(s,"pid"),num(s,"usage_percent"),num(s,"usage_resets_at"),num(s,"usage_ts")}
+        ' "$f" 2>/dev/null)
+        [ -n "$row" ] || continue
+        read -r pid p r uts <<<"$row"
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        kill -0 "$pid" 2>/dev/null || continue
+        found=1
+        case "$p" in ''|*[!0-9]*) continue ;; esac
+        case "$r" in ''|*[!0-9]*) r=0 ;; esac
+        case "$uts" in ''|*[!0-9.]*) uts=0 ;; esac
+        if awk -v a="$uts" -v b="$newest" 'BEGIN{exit !(a+0>=b+0)}'; then
+            newest=$uts codex_pct=$p codex_reset=$r codex_has_data=1
+        fi
+    done
+    [ "$found" = 1 ]
 }
 
 # ISO-8601 → epoch seconds (pure awk; GNU date can shadow BSD date -j on macOS).
@@ -335,7 +365,7 @@ refresh_provider() {
 }
 
 # Render one segment: "<mark> N% ⟳ XhYm". Empty string if not showable.
-# Uses: subbed has_data pct resets_epoch; $1=provider (claude|grok)
+# Uses: subbed has_data pct resets_epoch; $1=provider (claude|codex|grok)
 render_segment() {
     local provider=$1 mark col rc diff h m d
     [ "$subbed" = 1 ] || return 0
@@ -346,6 +376,7 @@ render_segment() {
     # provider without a mark falls back to its bare name, so it still renders.
     case "$provider" in
         claude) mark='#[fg=#d97757]✻' ;;
+        codex)  mark='#[fg=#10a37f]◎' ;;
         grok)   mark='#[fg=#ffffff]𝕏' ;;
         *)      mark="#[fg=colour244]${provider}:" ;;
     esac
@@ -371,12 +402,14 @@ grok_cache="$rundir/grok-usage.cache"
 grok_lock="$rundir/grok-usage.lock"
 
 have_claude=0
+have_codex=0
 have_grok=0
 claude_open && have_claude=1
+codex_open && have_codex=1
 grok_open && have_grok=1
 
 # Nothing open → stay silent (no network, no output).
-[ "$have_claude" = 1 ] || [ "$have_grok" = 1 ] || exit 0
+[ "$have_claude" = 1 ] || [ "$have_codex" = 1 ] || [ "$have_grok" = 1 ] || exit 0
 
 [ "$have_claude" = 1 ] && refresh_provider claude "$claude_cache" "$claude_lock"
 [ "$have_grok" = 1 ] && refresh_provider grok "$grok_cache" "$grok_lock"
@@ -385,6 +418,11 @@ parts=()
 if [ "$have_claude" = 1 ]; then
     read_cache "$claude_cache"
     seg=$(render_segment claude)
+    [ -n "$seg" ] && parts+=("$seg")
+fi
+if [ "$have_codex" = 1 ] && [ "$codex_has_data" = 1 ]; then
+    subbed=1 has_data=1 pct=$codex_pct resets_epoch=$codex_reset
+    seg=$(render_segment codex)
     [ -n "$seg" ] && parts+=("$seg")
 fi
 if [ "$have_grok" = 1 ]; then

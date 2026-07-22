@@ -47,7 +47,7 @@
 #
 # Pane/window listing is session-scoped (not `list-*-a`): only agents whose
 # panes live in this tmux session light that session's tabs. Agent discovery
-# (Claude registry, Grok roster, pi state, ps) stays process-global.
+# (Claude registry, Grok roster, pi/Codex state, ps) stays process-global.
 #
 # The unread dot needs memory the spinner doesn't: it fires when a window goes
 # working->finished while you're NOT on it, and clears when you next visit it
@@ -66,6 +66,8 @@
 #
 #   · pi  — no roster of its own; each session writes a self-contained
 #           <state_dir>/agents/<pid>.json (record type G).
+#   · Codex — the lifecycle hook writes a self-contained
+#           <state_dir>/agents/codex-<session>.json (also record type G).
 #   · Grok Build — already has a live roster at ~/.grok/active_sessions.json
 #           (session_id, pid, cwd). Display status is derived from that
 #           session's events.jsonl (turn_started/ended, permission_*), fed as
@@ -256,7 +258,7 @@ if [ "$1" = "--refresh" ]; then
             {
                 ps -eo pid=,ppid= | sed 's/^/P /'
                 # Session-scoped: only panes in this tmux session can anchor a tab.
-                agent_tabs_tmux list-panes -s -t "$tmux_sid" -F 'W #{pane_pid} #{window_id}'
+                agent_tabs_tmux list-panes -s -t "$tmux_sid" -F 'W #{pane_pid} #{window_id} #{pane_id}'
                 # One record line per file; see emit_json for why this is not a
                 # cat per file.
                 emit_json R "$claude_sessions"/*.json
@@ -384,7 +386,7 @@ if [ "$1" = "--refresh" ]; then
                 BEGIN{ ord["needs-permission"]=3; ord["errored"]=2; ord["working"]=1; ord["finished"]=0;
                        nc=0; STALE=86400000 }   # STALE: 24h in ms, matches monitor.c
                 $1=="P"{ parent[$2]=$3; next }
-                $1=="W"{ panewin[$2]=$3; next }
+                $1=="W"{ panewin[$2]=$3; paneidwin[$4]=$3; next }
                 # Skip "none": recording it would make an agent that appears and
                 # finishes inside one tick look like a working->finished edge.
                 $1=="C"{ if($3!="none"){ prevst[$2]=$3; prevun[$2]=$4 } next }
@@ -418,12 +420,16 @@ if [ "$1" = "--refresh" ]; then
                          c_hst[i]=str(l,"status"); c_hev[i]=str(l,"last_event");
                          ts=num(l,"ts"); c_hms[i]=(ts==""?0:ts*1000); next }
                 # Direct-status candidates (no registry-join, no bg-spare merge):
-                # status is already final in c_pist. G = pi agents/*.json; K = Grok
+                # status is final in c_pist. G = pi/Codex agents/*.json; K = Grok
                 # Build (roster + derived events status, emitted by the shell above).
                 $1=="G"{ l=$0; sub(/^G /,"",l);
+                         pid=num(l,"pid"); if(pid=="" || !(pid in parent)) next;
                          ts=num(l,"ts"); tms=(ts==""?0:ts*1000);
-                         if(tms>0 && now_ms+0-tms > STALE) next;
-                         n=++nc; c_pid[n]=num(l,"pid"); c_bg[n]=0; c_direct[n]=1;
+                         # A live direct agent remains valid even if it has been
+                         # idle for more than a day. Dead records are discarded
+                         # above immediately, rather than lighting a stale pane.
+                         n=++nc; c_pid[n]=pid; c_bg[n]=0; c_direct[n]=1;
+                         c_pane[n]=str(l,"tmux_pane");
                          c_name[n]=str(l,"name"); c_cwd[n]=str(l,"cwd");
                          c_pist[n]=str(l,"status"); next }
                 $1=="K"{ l=$0; sub(/^K /,"",l);
@@ -450,13 +456,19 @@ if [ "$1" = "--refresh" ]; then
                     # hides the real status.
                     for(a=1;a<=nc;a++){
                         if(c_bg[a]) continue;
-                        cur=c_pid[a]; wid="";
-                        for(h=0; h<25 && cur+0>1; h++){
-                            if(cur in panewin){ wid=panewin[cur]; break }
-                            if(cur in parent) cur=parent[cur]; else break;
+                        wid="";
+                        # Hook-written agents know the exact inherited tmux pane;
+                        # prefer it so intermediary hook shells do not matter.
+                        if(c_direct[a] && (c_pane[a] in paneidwin)) wid=paneidwin[c_pane[a]];
+                        if(wid==""){
+                            cur=c_pid[a];
+                            for(h=0; h<25 && cur+0>1; h++){
+                                if(cur in panewin){ wid=panewin[cur]; break }
+                                if(cur in parent) cur=parent[cur]; else break;
+                            }
                         }
                         if(wid=="") continue;               # dead/exited or no pane
-                        if(c_direct[a]){                    # pi/Grok: status already final
+                        if(c_direct[a]){                    # pi/Codex/Grok: final status
                             st=c_pist[a];
                         } else {
                             # A frozen frontend stops updating its own file once it
