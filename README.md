@@ -3,12 +3,13 @@
 Coding-agent status in your tmux tab bar.
 Think of it like a very lightweight [cmux](https://cmux.com), which is what inspired it.
 Also adds a hotkey to jump to the next tab that needs attention, and an
-optional usage module that shows quota usage for Claude, Codex, and Grok, with the
-next reset time.
+optional usage module that shows quota usage for Claude, Codex, and Grok
+(with next reset time), plus the remaining OpenRouter credit balance when a
+pi session is running an OpenRouter-routed model.
 
 ```
   ⠙ my-project   ● other-tab   ? needs-you   plain-shell
-                             ✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝕏 2% ⟳ 3d20h
+                             ✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝕏 2% ⟳ 3d20h  OR $20.468
 ```
 
 Supports Claude Code, Codex CLI, Grok Build, and pi.
@@ -148,14 +149,14 @@ expose a reliable failure lifecycle event, so it does not synthesize `e`.
 session `events.jsonl` (needs `jq` for the roster; soft-skips if missing). Also
 treats open plan-approval / question waits as `?`.
 
-## Usage readout (Claude + Codex + Grok)
+## Usage readout (Claude + Codex + Grok + OpenRouter)
 
 `#{agent_usage}` prints each provider's mark — `✻` for Claude, `◎` for Codex,
-`𝕏` for Grok — with its percent and reset countdown, for each provider that
-currently has an open session:
+`𝕏` for Grok, `OR` for OpenRouter — with its percent and reset countdown, for
+each provider that currently has an open session:
 
 ```
-✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝕏 2% ⟳ 3d20h
+✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝕏 2% ⟳ 3d20h  OR $20.468
 ```
 
 | Provider | Shown when | Metric | Auth |
@@ -163,15 +164,16 @@ currently has an open session:
 | Claude | live pid in `~/.claude/sessions/` | 5-hour window (same as Claude `/usage`) | Keychain `Claude Code-credentials` (or `~/.claude/.credentials.json`) |
 | Codex | live pid from the Codex hook | primary rate-limit window | local transcript (no credential or request) |
 | Grok | live pid in `~/.grok/active_sessions.json` | weekly credits pool (`creditUsagePercent`) | `~/.grok/auth.json` OIDC token |
+| OpenRouter | a live pi session whose model `provider` is `openrouter` | remaining prepaid credit balance (`/api/v1/credits`), to tenths of a cent | `$OPENROUTER_API_KEY` (read from the tmux env) |
 
 If only one agent is open, only that label appears. Free / API-key Claude auth
 hides Claude; API-key Codex sessions with no subscription quota hide Codex;
-missing Grok login hides Grok.
+missing Grok login hides Grok; no OpenRouter-routed pi session hides OpenRouter.
 
-Claude and Grok network polls are timid: never on startup (startup delay first),
-only while some session is working **and** that provider has an open session,
-at most every few minutes, with independent exponential backoff. Codex makes no
-poll: its hook captures an already-local reading.
+Claude, Grok, and OpenRouter network polls are timid: never on startup (startup
+delay first), only while some session is working **and** that provider has an
+open session, at most every few minutes, with independent exponential backoff.
+Codex makes no poll: its hook captures an already-local reading.
 
 ## Hooks (Claude + Codex + pi)
 
@@ -226,7 +228,9 @@ or changed quota data simply hides the Codex usage segment.
 cp hooks/pi-hook.ts ~/.pi/agent/extensions/   # or symlink
 ```
 
-pi auto-discovers `*.ts` there. Writes `<state_dir>/agents/<pid>.json`.
+pi auto-discovers `*.ts` there. Writes `<state_dir>/agents/<pid>.json`,
+recording the model id and provider (the provider is what lets the usage bar
+tell an OpenRouter-routed pi session from a direct-provider one).
 
 ## State directory
 
@@ -240,7 +244,7 @@ Plugin-owned runtime data lives under your tmux config tree:
 | else | `~/.config/tmux/tmux-agent-tabs/` |
 
 Contents: `state/`, `agents/`, `tabicons.cache`, `usage.cache`,
-`grok-usage.cache`, locks.
+`grok-usage.cache`, `openrouter-usage.cache`, locks.
 
 External inputs (not moved): Claude's `~/.claude/sessions/`, Codex session
 transcripts under `~/.codex/sessions/`, Grok under
@@ -251,7 +255,7 @@ credentials.
 
 - tmux
 - bash
-- `curl` (Claude/Grok usage only)
+- `curl` (Claude/Grok/OpenRouter usage only)
 - `jq` (Grok roster only; optional)
 - Python 3 (Claude and Codex hooks only)
 - Node (pi runtime; pi-hook is TypeScript for pi's loader)

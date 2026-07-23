@@ -55,9 +55,13 @@ function writeState(status: string, ctx: any, message = ""): void {
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true });
     // ctx.cwd is authoritative per-event; fall back to the process cwd. ctx.model
-    // is a Model object — its id is the display string (e.g. "deepseek/...").
+    // is a Model object — its id is the display string (e.g. "deepseek/..."), and
+    // its provider is the routing provider id (e.g. "openrouter", "anthropic").
+    // The provider is what lets the usage bar tell an OpenRouter-routed session
+    // from a direct-provider one with a slash-shaped model id.
     const cwd = (ctx && ctx.cwd) || process.cwd();
     const model = (ctx && ctx.model && (ctx.model.id || ctx.model.name)) || "";
+    const provider = (ctx && ctx.model && ctx.model.provider) || "";
     const state = {
       agent: "pi",
       session_id: `pi-${PID}`,
@@ -65,6 +69,7 @@ function writeState(status: string, ctx: any, message = ""): void {
       cwd,
       name: sessionName(cwd),
       model,
+      provider,
       status,
       message: oneLine(message),
       // TMUX_PANE is inherited from the pane pi launched in (fallback for the

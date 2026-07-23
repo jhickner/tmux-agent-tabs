@@ -123,6 +123,30 @@ codex_open() {
     [ "$found" = 1 ]
 }
 
+# Open pi session routed through OpenRouter: a pi state file whose provider is
+# "openrouter" and whose pid is still alive. The provider field is written by
+# hooks/pi-hook.ts (ctx.model.provider); a slash-shaped model id alone is NOT a
+# reliable OpenRouter signal, so we key off provider exactly.
+openrouter_open() {
+    local f row pid provider found=0
+    [ -d "$dir/agents" ] || return 1
+    for f in "$dir"/agents/*.json; do
+        [ -f "$f" ] || continue
+        row=$(awk '
+            function str(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*\"[^\"]*\"")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*\"/,"",v);sub(/\"$/,"",v);return v}return ""}
+            function num(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*-?[0-9.]+")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*/,"",v);return v}return ""}
+            {s=s $0} END{if(str(s,"agent")=="pi") print num(s,"pid"),str(s,"provider")}
+        ' "$f" 2>/dev/null)
+        [ -n "$row" ] || continue
+        read -r pid provider <<<"$row"
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        kill -0 "$pid" 2>/dev/null || continue
+        [ "$provider" = "openrouter" ] || continue
+        found=1
+    done
+    [ "$found" = 1 ]
+}
+
 # ISO-8601 → epoch seconds (pure awk; GNU date can shadow BSD date -j on macOS).
 # Handles trailing Z and ±HH:MM offsets. Shared by Claude resets_at and Grok period end.
 iso_to_epoch_awk='
@@ -161,6 +185,64 @@ write_cache() {
     printf '%s %s %s %s %s %s %s\n' \
         "$startup" "$last_fetch" "$resets_epoch" "$subbed" "$has_data" "$pct" "$fails" \
         > "$c.tmp" && mv -f "$c.tmp" "$c"
+}
+
+# OpenRouter cache is a different shape (balance in micro-dollars, no
+# resets/subbed), so it gets its own read/write pair rather than overloading the
+# pct schema. Micro-dollars (×1e6) preserves the API's sub-cent precision.
+# Line: <startup> <last_fetch> <remaining_micro> <total_micro> <fails>
+read_cache_or() {
+    read -r or_startup or_last_fetch or_remaining or_total or_fails < <(sed -n '1p' "$1" 2>/dev/null)
+    : "${or_startup:=$now}" "${or_last_fetch:=0}" "${or_remaining:=-1}" "${or_total:=0}" "${or_fails:=0}"
+    case "$or_startup"    in ''|*[!0-9]*) or_startup=$now ;; esac
+    case "$or_last_fetch" in ''|*[!0-9]*) or_last_fetch=0 ;; esac
+    case "$or_remaining"  in ''|*[!0-9]*) or_remaining=-1 ;; esac
+    case "$or_total"      in ''|*[!0-9]*) or_total=0 ;; esac
+    case "$or_fails"      in ''|*[!0-9]*) or_fails=0 ;; esac
+}
+
+write_cache_or() {
+    local c=$1
+    printf '%s %s %s %s %s\n' \
+        "$or_startup" "$or_last_fetch" "$or_remaining" "$or_total" "$or_fails" \
+        > "$c.tmp" && mv -f "$c.tmp" "$c"
+}
+
+# Refresh the OpenRouter balance. Same timid cadence as refresh_provider:
+# never on startup, at most once per POLL_INTERVAL (with backoff) thereafter,
+# and only while some agent in this tmux session is working.
+refresh_openrouter() {
+    local cache=$1 lock=$2 first_run=0 due=0 eff b
+    read_cache_or "$cache"
+    [ -f "$cache" ] || first_run=1
+    eff=$POLL_INTERVAL; b=$or_fails
+    while [ "$b" -gt 0 ] && [ "$eff" -lt 2880 ]; do eff=$(( eff * 2 )); b=$(( b - 1 )); done
+    if [ "$(( now - or_startup ))" -ge "$STARTUP_DELAY" ] && \
+       [ "$(( now - or_last_fetch ))" -ge "$eff" ]; then
+        due=1
+    fi
+    if { [ "$first_run" = 1 ] || { [ "$due" = 1 ] && any_working; }; } \
+       && mkdir "$lock" 2>/dev/null; then
+        trap 'rmdir "'"$lock"'" 2>/dev/null' EXIT
+        if [ "$first_run" = 1 ]; then
+            or_startup=$now
+            if [ "$PLACEHOLDER" = 1 ]; then
+                or_total=35000000
+                or_remaining=$(awk -v t="$now" 'BEGIN{ print int(20000000+8000000*sin(t/500.0)) }')
+            fi
+        elif [ "$due" = 1 ]; then
+            fetch_openrouter
+            if [ "${or_remaining:-0}" -ge 0 ] 2>/dev/null; then
+                or_fails=0
+            elif [ "$fetched" = 1 ] && [ "$or_fails" -lt 4 ]; then
+                or_fails=$(( or_fails + 1 ))
+            fi
+            or_last_fetch=$now
+        fi
+        write_cache_or "$cache"
+        rmdir "$lock" 2>/dev/null
+        trap - EXIT
+    fi
 }
 
 # ---- Claude fetch: OAuth usage, five_hour window ----------------------------
@@ -303,6 +385,48 @@ fetch_grok() {
         }")
 }
 
+# ---- OpenRouter fetch: prepaid credits balance ---------------------------
+# Sets: or_remaining (micro-dollars, -1 if unknown), or_total (micro-dollars),
+# fetched (1 on a real network hit). Credits don't reset on a window — they're a
+# prepaid pool — so there's no resets_epoch here; the segment shows a dollar
+# amount, not %. The API returns total_usage with real sub-cent precision
+# (e.g. 14.532460375), so we keep it by scaling to micro-dollars (×1e6, int).
+fetch_openrouter() {
+    or_remaining=-1
+    or_total=0
+    fetched=0
+    local key resp
+    if [ "$PLACEHOLDER" = 1 ]; then
+        or_total=35000000
+        or_remaining=$(awk -v t="$now" 'BEGIN{ print int(20000000+8000000*sin(t/500.0)) }')
+        subbed=1
+        return
+    fi
+    key="${OPENROUTER_API_KEY:-}"
+    if [ -z "$key" ]; then
+        subbed=0
+        return
+    fi
+    subbed=1
+    fetched=1
+    resp=$(curl -sS --max-time 10 -H "Authorization: Bearer $key" \
+        https://openrouter.ai/api/v1/credits 2>/dev/null)
+    # data.total_credits / data.total_usage → micro-dollars (×1e6, int) so the
+    # fractional cents survive — cents would round them away.
+    read -r or_total or_used _rest < <(printf '%s' "$resp" | tr '\n' ' ' | awk '
+        { s=$0; t=0; u=0;
+          if (match(s, /"total_credits"[ ]*:[ ]*[0-9.]+/)) { v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); t=v }
+          if (match(s, /"total_usage"[ ]*:[ ]*[0-9.]+/)) { v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); u=v }
+          printf "%d %d", int((t+0)*1000000+0.5), int((u+0)*1000000+0.5) }')
+    case "$or_total" in ''|*[!0-9]*) or_total=0 ;; esac
+    case "$or_used"  in ''|*[!0-9]*) or_used=0 ;; esac
+    if [ "$or_total" -le 0 ] 2>/dev/null; then
+        or_remaining=-1
+    else
+        or_remaining=$(( or_total - or_used ))
+    fi
+}
+
 # Refresh one provider. $1=name (claude|grok), $2=cache path, $3=lock path.
 # Uses open-session check already done by caller (only called when open).
 refresh_provider() {
@@ -395,24 +519,46 @@ render_segment() {
     fi
 }
 
+# Render the OpenRouter segment: a teal "OR" + remaining dollars, to tenths
+# of a cent (3 decimal places) so the fractional-cent drift the API exposes is
+# visible. No countdown — credits are a prepaid pool, not a rate-limited window.
+# Red under 10% left. Fields are micro-dollars (×1e6).
+render_openrouter() {
+    local mark col amt frac
+    [ "${or_remaining:--1}" -ge 0 ] 2>/dev/null || return 0
+    [ "${or_total:-0}" -gt 0 ] 2>/dev/null || return 0
+    mark='#[fg=#2b9a7a]OR'
+    amt=$(awk -v r="$or_remaining" 'BEGIN{ printf "%.3f", r/1000000 }')
+    # frac is a plain percentage regardless of the unit (micro or cents), so the
+    # low-balance threshold needs no rescaling.
+    frac=$(( or_remaining * 100 / or_total ))
+    if [ "$frac" -lt 10 ]; then col=colour167; else col=default; fi
+    printf '%s #[fg=%s,bold]$%s#[nobold]' "$mark" "$col" "$amt"
+}
+
 # ---- main -------------------------------------------------------------------
 claude_cache="$rundir/usage.cache"
 claude_lock="$rundir/usage.lock"
 grok_cache="$rundir/grok-usage.cache"
 grok_lock="$rundir/grok-usage.lock"
+or_cache="$rundir/openrouter-usage.cache"
+or_lock="$rundir/openrouter-usage.lock"
 
 have_claude=0
 have_codex=0
 have_grok=0
+have_openrouter=0
 claude_open && have_claude=1
 codex_open && have_codex=1
 grok_open && have_grok=1
+openrouter_open && have_openrouter=1
 
 # Nothing open → stay silent (no network, no output).
-[ "$have_claude" = 1 ] || [ "$have_codex" = 1 ] || [ "$have_grok" = 1 ] || exit 0
+[ "$have_claude" = 1 ] || [ "$have_codex" = 1 ] || [ "$have_grok" = 1 ] || [ "$have_openrouter" = 1 ] || exit 0
 
 [ "$have_claude" = 1 ] && refresh_provider claude "$claude_cache" "$claude_lock"
 [ "$have_grok" = 1 ] && refresh_provider grok "$grok_cache" "$grok_lock"
+[ "$have_openrouter" = 1 ] && refresh_openrouter "$or_cache" "$or_lock"
 
 parts=()
 if [ "$have_claude" = 1 ]; then
@@ -428,6 +574,11 @@ fi
 if [ "$have_grok" = 1 ]; then
     read_cache "$grok_cache"
     seg=$(render_segment grok)
+    [ -n "$seg" ] && parts+=("$seg")
+fi
+if [ "$have_openrouter" = 1 ]; then
+    read_cache_or "$or_cache"
+    seg=$(render_openrouter)
     [ -n "$seg" ] && parts+=("$seg")
 fi
 
