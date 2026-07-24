@@ -5,7 +5,7 @@
 # Prints each provider as its mark, then percent + reset countdown, for every
 # provider that currently has an open session:
 #
-#     ✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝕏 2% ⟳ 3d20h
+#     ✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝚇 2% ⟳ 3d20h
 #
 # A provider is shown only while one of its sessions is open. No progress bar —
 # just the mark, percent, and countdown (5-hour window for Claude, Codex's
@@ -501,11 +501,15 @@ render_segment() {
     case "$provider" in
         claude) mark='#[fg=#d97757]✻' ;;
         codex)  mark='#[fg=#10a37f]◎' ;;
-        grok)   mark='#[fg=#ffffff]𝕏' ;;
+        grok)   mark='#[fg=#ffffff]𝚇' ;;
         *)      mark="#[fg=colour244]${provider}:" ;;
     esac
     col=$(pct_color "$pct")
-    printf '%s #[fg=%s,bold]%s%%#[nobold]' "$mark" "$col" "$pct"
+    # range=user|atu-<provider> makes the segment clickable: the plugin's
+    # MouseDown1Status binding reads #{mouse_status_range} and hands it to
+    # scripts/jump, which switches to a window running that provider's session.
+    # The prefix is kept short: tmux truncates mouse_status_range to 15 chars.
+    printf '#[range=user|atu-%s]%s #[fg=%s,bold]%s%%#[nobold]' "$provider" "$mark" "$col" "$pct"
     if [ "$resets_epoch" -gt "$now" ] 2>/dev/null; then
         diff=$(( resets_epoch - now ))
         d=$(( diff / 86400 ))
@@ -517,9 +521,10 @@ render_segment() {
         # Space after ⟳: it's a double-width glyph and otherwise collides with the countdown.
         printf ' #[fg=colour244]⟳ %s' "$rc"
     fi
+    printf '#[norange]'
 }
 
-# Render the OpenRouter segment: a teal "OR" + remaining dollars, to tenths
+# Render the OpenRouter segment: a teal "⑂" + remaining dollars, to tenths
 # of a cent (3 decimal places) so the fractional-cent drift the API exposes is
 # visible. No countdown — credits are a prepaid pool, not a rate-limited window.
 # Red under 10% left. Fields are micro-dollars (×1e6).
@@ -527,13 +532,13 @@ render_openrouter() {
     local mark col amt frac
     [ "${or_remaining:--1}" -ge 0 ] 2>/dev/null || return 0
     [ "${or_total:-0}" -gt 0 ] 2>/dev/null || return 0
-    mark='#[fg=#2b9a7a]OR'
+    mark='#[fg=#2b9a7a]⑂'
     amt=$(awk -v r="$or_remaining" 'BEGIN{ printf "%.3f", r/1000000 }')
     # frac is a plain percentage regardless of the unit (micro or cents), so the
     # low-balance threshold needs no rescaling.
     frac=$(( or_remaining * 100 / or_total ))
     if [ "$frac" -lt 10 ]; then col=colour167; else col=default; fi
-    printf '%s #[fg=%s,bold]$%s#[nobold]' "$mark" "$col" "$amt"
+    printf '#[range=user|atu-openrouter]%s #[fg=%s,bold]$%s#[nobold]#[norange]' "$mark" "$col" "$amt"
 }
 
 # ---- main -------------------------------------------------------------------

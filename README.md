@@ -9,7 +9,7 @@ pi session is running an OpenRouter-routed model.
 
 ```
   ⠙ my-project   ● other-tab   ? needs-you   plain-shell
-                             ✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝕏 2% ⟳ 3d20h  OR $20.468
+                             ✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝚇 2% ⟳ 3d20h  ⑂ $20.468
 ```
 
 Supports Claude Code, Codex CLI, Grok Build, and pi.
@@ -52,6 +52,7 @@ Reload (`prefix + I` to install, then reload the config). The plugin sets
 |--------|---------|---------|
 | `@agent_tabs_next_key` | `M-a` | Jump to next window wanting attention (`●` / `?` / `e`). Set `off` to disable. |
 | `@agent_tabs_next_prefix` | (unset) | Set to `on` to require the tmux prefix for that key. |
+| `@agent_tabs_usage_click` | (on) | Click a usage segment to jump to a window running that provider. Set `off` to disable. |
 | `@agent_tabs_status_interval` | (on) | Set to `off` to leave `status-interval` alone. |
 | `@agent_tabs_color_working` | `#3d8fd1` | Spinner / working marker color. |
 | `@agent_tabs_color_needs_permission` | `#c94922` | `?` marker color. |
@@ -152,11 +153,11 @@ treats open plan-approval / question waits as `?`.
 ## Usage readout (Claude + Codex + Grok + OpenRouter)
 
 `#{agent_usage}` prints each provider's mark — `✻` for Claude, `◎` for Codex,
-`𝕏` for Grok, `OR` for OpenRouter — with its percent and reset countdown, for
+`𝚇` for Grok, `⑂` for OpenRouter — with its percent and reset countdown, for
 each provider that currently has an open session:
 
 ```
-✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝕏 2% ⟳ 3d20h  OR $20.468
+✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝚇 2% ⟳ 3d20h  ⑂ $20.468
 ```
 
 | Provider | Shown when | Metric | Auth |
@@ -169,6 +170,11 @@ each provider that currently has an open session:
 If only one agent is open, only that label appears. Free / API-key Claude auth
 hides Claude; API-key Codex sessions with no subscription quota hide Codex;
 missing Grok login hides Grok; no OpenRouter-routed pi session hides OpenRouter.
+
+Each segment is clickable: clicking a provider's mark/percent jumps to a window
+running that provider's session (switching sessions if it lives in another one).
+Clicking a window tab still selects it as usual. Disable with
+`set -g @agent_tabs_usage_click 'off'`.
 
 Claude, Grok, and OpenRouter network polls are timid: never on startup (startup
 delay first), only while some session is working **and** that provider has an

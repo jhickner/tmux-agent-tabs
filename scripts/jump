@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+#
+# jump <provider> [session_id] — switch the tmux client to a window that is
+# running the given provider's coding-agent session (claude|codex|grok|
+# openrouter). The usage readout (scripts/usage) wraps each provider segment in
+# a clickable tmux range=user|atu-<provider>, and the plugin's MouseDown1Status
+# binding calls this script with the clicked range; an "atu-" prefix on the
+# argument is stripped, so either "grok" or "atu-grok" works.
+#
+# It resolves a provider to a window the same way tab-icon anchors a session:
+# pi/Codex sessions record their own tmux pane, so that pane's window is used
+# directly; otherwise the session pid is walked up the process tree to a tmux
+# pane. All tmux sessions are searched (a provider may be running outside the
+# clicked one) and the client is switched to the target's session when it lives
+# elsewhere. A no-op when the provider has no live session in reach.
+#
+# Bound automatically by the plugin (see @agent_tabs_usage_click in
+# agent-tabs.tmux); to invoke by hand:
+#     scripts/jump grok '#{session_id}'
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
+# shellcheck source=paths.sh
+. "$SCRIPT_DIR/paths.sh"
+
+[ -n "$TMUX" ] || exit 0
+
+provider="${1#atu-}"
+[ -n "$provider" ] || exit 0
+sid="${2:-}"
+[ -n "$sid" ] || sid="$(agent_tabs_tmux_session_id)"
+[ -n "$sid" ] || exit 0
+
+dir="$(agent_tabs_state_dir)"
+claude_sessions="$(agent_tabs_claude_sessions)"
+
+# Emit one anchor line per live session of a provider: "PANE <pane_id>" when the
+# agent recorded its own tmux pane (pi/Codex hooks do), else "PID <pid>" to walk
+# the process tree. Only live sessions count — a dead session's recorded pane can
+# outlive it and would jump to whatever now holds that pane.
+provider_anchors() {
+    local f
+    case "$provider" in
+        claude)
+            [ -d "$claude_sessions" ] || return 0
+            awk 'match($0, /"pid"[ ]*:[ ]*[0-9]+/) {
+                     v=substr($0,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); print "PID", v
+                 }' "$claude_sessions"/*.json 2>/dev/null
+            ;;
+        grok)
+            f="$HOME/.grok/active_sessions.json"
+            [ -f "$f" ] || return 0
+            sed -n 's/.*"pid"[ ]*:[ ]*\([0-9][0-9]*\).*/PID \1/p' "$f"
+            ;;
+        codex|openrouter)
+            [ -d "$dir/agents" ] || return 0
+            for f in "$dir"/agents/*.json; do
+                [ -f "$f" ] || continue
+                read -r a prov pid pane < <(awk '
+                    function str(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*\"[^\"]*\"")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*\"/,"",v);sub(/\"$/,"",v);return v}return "-"}
+                    function num(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*-?[0-9.]+")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*/,"",v);return v}return "-"}
+                    {s=s $0} END{print str(s,"agent"), str(s,"provider"), num(s,"pid"), str(s,"tmux_pane")}
+                ' "$f" 2>/dev/null)
+                case "$provider" in
+                    codex)      [ "$a" = codex ] || continue ;;
+                    openrouter) { [ "$a" = pi ] && [ "$prov" = openrouter ]; } || continue ;;
+                esac
+                case "$pid" in ''|-|*[!0-9]*) continue ;; esac
+                kill -0 "$pid" 2>/dev/null || continue
+                if [ "$pane" != "-" ] && [ -n "$pane" ]; then
+                    printf 'PANE %s\n' "$pane"
+                else
+                    printf 'PID %s\n' "$pid"
+                fi
+            done
+            ;;
+    esac
+}
+
+# Resolve the first anchor that maps to a live window: PANE via the pane-id map,
+# PID by walking up the process tree to a pane. Prints "<window_id> <session_id>".
+target=$(
+    {
+        provider_anchors
+        ps -eo pid=,ppid= | sed 's/^/P /'
+        agent_tabs_tmux list-panes -a -F 'W #{pane_pid} #{window_id} #{pane_id} #{session_id}'
+    } | awk '
+        $1=="P"   { parent[$2]=$3; next }
+        $1=="W"   { panewin[$2]=$3; panesess[$2]=$5; paneidwin[$4]=$3; paneidsess[$4]=$5; next }
+        $1=="PANE"{ typ[++n]="pane"; val[n]=$2; next }
+        $1=="PID" { typ[++n]="pid";  val[n]=$2; next }
+        END{
+            for(i=1;i<=n;i++){
+                if(typ[i]=="pane"){
+                    if(val[i] in paneidwin){ print paneidwin[val[i]], paneidsess[val[i]]; exit }
+                    continue
+                }
+                cur=val[i];
+                for(h=0; h<25 && cur+0>1; h++){
+                    if(cur in panewin){ print panewin[cur], panesess[cur]; exit }
+                    if(cur in parent) cur=parent[cur]; else break;
+                }
+            }
+        }')
+
+read -r tw ts <<<"$target"
+[ -n "$tw" ] || exit 0
+agent_tabs_tmux select-window -t "$tw" 2>/dev/null
+[ -n "$ts" ] && [ "$ts" != "$sid" ] && \
+    agent_tabs_tmux switch-client -t "$ts" 2>/dev/null
+exit 0

@@ -128,3 +128,18 @@ if [ "$next_key" != "off" ]; then
         t bind-key -n "$next_key" run-shell "$CURRENT_DIR/scripts/next-dot '#{session_id}'"
     fi
 fi
+
+# --- usage click-to-jump -----------------------------------------------------
+# Click a provider segment in the usage readout to jump to a window running that
+# provider's session. scripts/usage wraps each segment in
+# range=user|atu-<provider> (short prefix: tmux caps mouse_status_range at 15
+# chars); MouseDown1Status hands the clicked range to scripts/jump and falls
+# back to tmux's default window-select (-t=) for any other status click, so
+# clicking window tabs still works. Disable with:
+#   set -g @agent_tabs_usage_click 'off'
+if [ "$(t show-option -gqv @agent_tabs_usage_click)" != "off" ]; then
+    t bind-key -n MouseDown1Status if-shell -F \
+        '#{m:atu-*,#{mouse_status_range}}' \
+        "run-shell -b \"$CURRENT_DIR/scripts/jump '#{mouse_status_range}' '#{session_id}'\"" \
+        "select-window -t="
+fi
