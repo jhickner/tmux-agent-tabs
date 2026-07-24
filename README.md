@@ -2,21 +2,35 @@
 
 Coding-agent status in your tmux tab bar.
 Think of it like a very lightweight [cmux](https://cmux.com), which is what inspired it.
-Also adds a hotkey to jump to the next tab that needs attention, and an
-optional usage module that shows quota usage for Claude, Codex, and Grok
-(with next reset time), plus the remaining OpenRouter credit balance when a
-pi session is running an OpenRouter-routed model.
 
+| icon | agent status |
+|------|--------|
+| ⠙ spinner | working/busy |
+| ? question mark | has a question / permission prompt |
+| e | error |
+| ● dot | complete (clears after first visit) |
+
+Supports:
+- claude code
+- codex
+- grok build
+- pi
+
+Hotkeys:
+- jump to next error/question/complete tab
+- jump to next tab with agent type (grok build, claude code, etc.)
+
+Usage bar:
+- shows remaining usage for Claude Code, Grok Build, Codex
+- shows remaining credit balance for openrouter
+- only visible when an agent of that type is visible
+
+
+Example tmux status bar:
 ```
-  ⠙ my-project   ● other-tab   ? needs-you   plain-shell
+  ⠙ agent1   ⠙ agent2   ● agent3   ? agent4   shell
                              ✻ 73% ⟳ 1h42m  ◎ 18% ⟳ 5d2h  𝚇 2% ⟳ 3d20h  ⑂ $20.468
 ```
-
-Supports Claude Code, Codex CLI, Grok Build, and pi.
-
-When a session is working you get a spinner. When it needs you, you get `?` or `e` or an
-unread `●`.
-
 
 ![agent-tabs demo](demo.gif)
 
