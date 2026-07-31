@@ -6,6 +6,7 @@ Think of it like a very lightweight [cmux](https://cmux.com), which is what insp
 | icon | agent status |
 |------|--------|
 | ⠙ spinner | working/busy |
+| ▘ spinner | plain command running under `scripts/busy` |
 | ? question mark | has a question / permission prompt |
 | e | error |
 | ● dot | complete (clears after first visit) |
@@ -15,6 +16,7 @@ Supports:
 - codex
 - grok build
 - pi
+- any long-running command, via the `busy` prefix
 
 Hotkeys:
 - jump to next error/question/complete tab
@@ -72,6 +74,8 @@ Reload (`prefix + I` to install, then reload the config). The plugin sets
 | `@agent_tabs_color_needs_permission` | `#c94922` | `?` marker color. |
 | `@agent_tabs_color_errored` | `#c94922` | `e` marker color. |
 | `@agent_tabs_color_unread` | `#ac9739` | Unread `●` marker color. |
+| `@agent_tabs_color_command` | `#5f9e6e` | Spinner color for a `busy`-wrapped command. |
+| `@agent_tabs_command_spinner` | `quad` | Spinner style for a `busy`-wrapped command. |
 | `@agent_tabs_dir` | (state dir) | Where the once-a-second status cache, lock and bell list live. |
 
 **Set `@agent_tabs_dir` if your tmux config tree is cloud-synced.** The status
@@ -91,7 +95,7 @@ session older than that would lose a live lock.
 Color values are anything tmux accepts in `#[fg=...]` (`#rrggbb`, `colour114`,
 `red`, …). Env vars also work (and win if both are set):
 `TABICON_COLOR_WORKING`, `TABICON_COLOR_NEEDS_PERMISSION`,
-`TABICON_COLOR_ERRORED`, `TABICON_COLOR_UNREAD`.
+`TABICON_COLOR_ERRORED`, `TABICON_COLOR_UNREAD`, `TABICON_COLOR_COMMAND`.
 
 ```tmux
 set -g @agent_tabs_color_working          '#7aa2f7'
@@ -103,7 +107,8 @@ set -g @agent_tabs_color_unread            '#e0af68'
 ### Spinner style
 
 ```tmux
-set-environment -g TABICON_SPINNER quad   # claude | braille | quad | quad-heavy | ascii
+set-environment -g TABICON_SPINNER quad   # claude | braille | quad | quad-heavy | dot | ascii
+set -g @agent_tabs_command_spinner braille   # same styles, for `busy` commands
 ```
 
 ### Finish chime
@@ -132,6 +137,7 @@ bind -n M-a run-shell '/path/to/tmux-agent-tabs/scripts/next-dot'
 | Marker | Meaning |
 |--------|---------|
 | spinner | working |
+| command spinner | a `busy`-wrapped command is running (own style + color) |
 | `?` | needs permission / waiting on you |
 | `e` | errored |
 | `●` | finished while you were away (unread) |
@@ -163,6 +169,36 @@ expose a reliable failure lifecycle event, so it does not synthesize `e`.
 **Grok Build** — reads `~/.grok/active_sessions.json` and derives status from
 session `events.jsonl` (needs `jq` for the roster; soft-skips if missing). Also
 treats open plan-approval / question waits as `?`.
+
+## Plain commands (`busy`)
+
+Prefix any long command with `scripts/busy` to give it the same tab treatment as
+an agent turn — its own spinner while it runs, the finish chime and the unread
+`●` when it ends in a tab you were not looking at:
+
+```sh
+busy make -j8
+busy npm test
+busy -n deploy ./deploy.sh prod
+```
+
+Put it on your `PATH` (`ln -s ~/.config/tmux/plugins/tmux-agent-tabs/scripts/busy
+~/.local/bin/busy`) or alias it. It is a transparent wrapper: exit status,
+stdio and signals are the command's own, and outside tmux it is a plain `exec`.
+
+| Flag | Meaning |
+|------|---------|
+| `-n name` | label recorded for the run (default: the command name) |
+| `--no-linger` | spinner only — no finish chime, no unread dot |
+
+The tab shows the command spinner while it runs, then `●` (or `e` on a non-zero
+exit) until you visit that window — a run too short to catch mid-tick still
+chimes and lights the dot. `busy` starts no helper process of its own: it writes
+a state file, marks it "sticky" on exit, and the refresher (already running,
+already tracking which window you are on) drops it the tick you visit the tab.
+
+Multiple `busy` runs in one window are fine: the most attention-worthy marker
+wins, so a running command still spins while an earlier one waits to be seen.
 
 ## Usage readout (Claude + Codex + Grok + OpenRouter)
 

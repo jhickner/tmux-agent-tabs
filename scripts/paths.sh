@@ -92,6 +92,16 @@ agent_tabs_cache_file() {
     printf '%s/tabicons.cache.%s.%s' "$(agent_tabs_runtime_dir)" "$key" "$sid"
 }
 
+# Sweep list: pids of the "sticky" command records (scripts/busy) whose window
+# has just been visited, so the refresher can drop the files. Same keying as the
+# cache — only the refresher owning that tmux session writes and reads it.
+agent_tabs_sweep_file() {
+    local sid="${1:-$(agent_tabs_tmux_session_id)}" key
+    [ -n "$sid" ] || return 1
+    key="$(agent_tabs_server_key)" || return 1
+    printf '%s/tabicons.sweep.%s.%s' "$(agent_tabs_runtime_dir)" "$key" "$sid"
+}
+
 agent_tabs_bells_file() {
     local sid="${1:-$(agent_tabs_tmux_session_id)}" key
     [ -n "$sid" ] || return 1

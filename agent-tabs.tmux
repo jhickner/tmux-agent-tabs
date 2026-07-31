@@ -33,6 +33,11 @@
 #   set -g @agent_tabs_color_needs_permission '#c94922'
 #   set -g @agent_tabs_color_errored          '#c94922'
 #   set -g @agent_tabs_color_unread           '#ac9739'
+#   set -g @agent_tabs_color_command          '#5f9e6e'   # scripts/busy runs
+#
+# Prefix any long command with scripts/busy to give it the same tab treatment as
+# an agent turn (its own spinner, then the chime and the unread dot):
+#   set -g @agent_tabs_command_spinner 'quad'   # claude|braille|quad|quad-heavy|dot|ascii
 #
 # Runtime dir for the once-a-second status cache (default: the state dir under
 # your tmux config). Move it if that tree is cloud-synced — a ~/.config that

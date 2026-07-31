@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+#
+# busy [-n name] [--no-linger] <command> [args...]
+#
+# Run any long command with the tab-bar treatment an agent turn gets: its own
+# spinner while it runs, the finish chime and the unread ● when it ends in a tab
+# you are not looking at.
+#
+#     busy make -j8
+#     busy npm test
+#     busy -n deploy ./scripts/deploy.sh prod
+#
+# Exit status, stdin/stdout/stderr and signals are the command's own — this is a
+# transparent wrapper, so it is safe to prefix anything. Outside tmux it is a
+# plain exec.
+#
+# Mechanics: writes the plugin's self-contained agent record (the same
+# <state_dir>/agents/*.json that pi and the Codex hook write, record type G in
+# tab-icon) with agent "cmd" and status "running"; tab-icon anchors it to the
+# tab through the recorded $TMUX_PANE.
+#
+# On exit the record is rewritten as finished/errored and marked "sticky", then
+# this process goes away. Sticky is what lets the record outlive its own pid:
+# the finished state has to survive past the shell prompt coming back, or there
+# would be nothing left to chime or to light the dot. No babysitter process is
+# needed for that — the refresher already runs once a second and already knows
+# which window you are looking at, so it owns the record from there and deletes
+# it the tick you visit the tab (see the sticky/sweep path in tab-icon).
+
+# This is the one script meant to sit on your PATH, so it is normally reached
+# through a symlink — and `dirname $0` then points at the *link's* directory
+# (which may itself be a link), not the checkout. Walk the links to the real
+# file. No readlink -f: it is GNU/newer-macOS only.
+self=$0
+while [ -L "$self" ]; do
+    link_dir="$(cd -P "$(dirname "$self")" 2>/dev/null && pwd)"
+    self="$(readlink "$self")"
+    case "$self" in /*) ;; *) self="$link_dir/$self" ;; esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$self")" 2>/dev/null && pwd)"
+
+usage() {
+    cat >&2 <<'EOF'
+usage: busy [-n name] [--no-linger] <command> [args...]
+
+  -n name      label recorded for the run (default: the command name)
+  --no-linger  drop the record as soon as the command exits: spinner while it
+               runs, but no finish chime and no unread dot
+EOF
+}
+
+linger=1
+label=
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n|--name)   label="$2"; shift 2 ;;
+        --no-linger) linger=0; shift ;;
+        -h|--help)   usage; exit 0 ;;
+        --)          shift; break ;;
+        -*)          usage; exit 2 ;;
+        *)           break ;;
+    esac
+done
+[ $# -gt 0 ] || { usage; exit 2; }
+
+# Nothing to paint outside tmux (and no pane to anchor the record to).
+[ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || exec "$@"
+
+# A broken install must not cost you the command you actually asked to run — the
+# marker is the extra here, the command is the point. Sourced after the argument
+# parse so the fallback execs your command, not our flags.
+if [ ! -r "$SCRIPT_DIR/paths.sh" ]; then
+    printf 'busy: no paths.sh next to %s — running unmonitored\n' "$self" >&2
+    exec "$@"
+fi
+# shellcheck source=paths.sh
+. "$SCRIPT_DIR/paths.sh"
+
+agents_dir="$(agent_tabs_state_dir)/agents"
+mkdir -p "$agents_dir" 2>/dev/null || exec "$@"
+
+cwd="$PWD"
+name="${label:-${1##*/}}"
+# The refresher maps a record back to its file by pid, so the name is a
+# contract, not a detail: tab-icon sweeps <state_dir>/agents/cmd-<pid>.json.
+state="$agents_dir/cmd-$$.json"
+
+# JSON string escaping for the few characters a cwd or a label can carry.
+jstr() {
+    local s=$1
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}
+    printf '"%s"' "$s"
+}
+
+# write_state <status> <sticky> — atomic, so a mid-tick reader never sees a
+# half-written record.
+write_state() {
+    printf '{"agent":"cmd","session_id":"cmd-%s","pid":%s,"cwd":%s,"name":%s,"status":"%s","sticky":%s,"tmux_pane":%s,"ts":%s}\n' \
+        "$$" "$$" "$(jstr "$cwd")" "$(jstr "$name")" "$1" "$2" "$(jstr "$TMUX_PANE")" "$(date +%s)" \
+        > "$state.tmp" 2>/dev/null && mv -f "$state.tmp" "$state" 2>/dev/null
+}
+
+# Covers every way out that isn't the handoff below (a kill, a failed write, an
+# early exit): no record left behind claiming to be running. A SIGKILL skips it,
+# but tab-icon drops a non-sticky record whose pid is gone, so the tab still
+# clears within a tick.
+cleanup() { rm -f "$state" "$state.tmp" 2>/dev/null; return 0; }
+trap cleanup EXIT
+# Deferred until the foreground command returns, so the command takes the signal
+# on its own terms and we still get to record how it ended. INT is the common
+# one (^C on a long build); TERM is treated the same way.
+trap ':' INT TERM
+
+write_state running 0
+
+"$@"
+rc=$?
+
+if [ "$linger" = 1 ]; then
+    st=finished
+    [ "$rc" -eq 0 ] || st=errored
+    # Hand the record to the refresher, and stop owning it: the EXIT trap must
+    # not delete what the tab is about to display.
+    if write_state "$st" 1; then trap - EXIT; fi
+fi
+
+exit "$rc"
