@@ -387,9 +387,10 @@ if [ "$1" = "--refresh" ]; then
             } | awk -v now_ms="${now}000" -v bells="$bells" -v sweep="$sweep" '
                 function str(s, key,   v){ if(match(s, "\"" key "\"[ ]*:[ ]*\"[^\"]*\"")){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*"/,"",v); sub(/"$/,"",v); return v } return "" }
                 function num(s, key,   v){ if(match(s, "\"" key "\"[ ]*:[ ]*-?[0-9.]+")){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); return v } return "" }
-                # display_status(): the hook status wins unless the registry is
-                # freshly "busy" (registry busy only loses to a strictly newer
-                # hook event). Mirrors monitor.c so the icon matches the monitor.
+                # display_status(): the hook refines the registry — it can raise a
+                # fresher attention state (?/e), but it cannot call a session idle
+                # while the registry still says busy. Mirrors monitor.c so the icon
+                # matches the monitor.
                 function disp(rs,rms,hs,hms,hev,   rb,rw,hook_ok){
                     # +0 forces numeric compares: num() returns strings, and
                     # number-vs-string compares lexically in awk ("1.78e+12" <
@@ -408,10 +409,21 @@ if [ "$1" = "--refresh" ]; then
                     if(hs!="" && hook_ok){
                         if(hs=="needs-permission") return "needs-permission";
                         if(hs=="errored")          return "errored";
-                        if(hs=="finished")         return "finished";
-                        # A Notification means Claude is waiting on you, never active
-                        # work; older hook.py wrote status "working" for it.
-                        if(hev=="Notification")    return "finished";
+                        # "Turn ended" is not "session idle". Stop fires when the
+                        # main turn ends, which is also what a fanout does the
+                        # moment it hands its work to background agents — they
+                        # keep running with no hook of their own, and the registry
+                        # is the only thing that still knows (it stays "busy").
+                        # So an idle-flavored hook only wins when the registry
+                        # agrees the session stopped working. In the ordinary
+                        # turn end the registry goes idle at the same moment, so
+                        # this costs nothing there.
+                        if(!rb){
+                            if(hs=="finished")      return "finished";
+                            # A Notification means Claude is waiting on you, never
+                            # active work; older hook.py wrote status "working".
+                            if(hev=="Notification") return "finished";
+                        }
                     }
                     if(rb) return "working";
                     if(rw) return "needs-permission";   # registry "waiting" = blocked on you
