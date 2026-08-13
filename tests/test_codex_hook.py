@@ -142,6 +142,80 @@ class CodexIntegrationTest(unittest.TestCase):
         self.assertIn("42%", result.stdout)
         self.assertNotIn("91%", result.stdout)
 
+    def test_usage_discovers_direct_claude_and_grok_wrappers(self):
+        agents = self.state / "agents"
+        agents.mkdir(parents=True)
+        now = int(time.time())
+        for provider in ("claude", "grok"):
+            (agents / f"{provider}-wrapper.json").write_text(
+                json.dumps(
+                    {
+                        "agent": provider,
+                        "pid": os.getpid(),
+                        "status": "finished",
+                        "ts": now,
+                        "tmux_pane": "%99",
+                    }
+                )
+            )
+        # Fresh caches make this a rendering/discovery test only: neither
+        # provider endpoint is contacted.
+        reset = now + 7200
+        (self.state / "usage.cache").write_text(
+            f"{now - 300} {now} {reset} 1 1 23 0\n"
+        )
+        (self.state / "grok-usage.cache").write_text(
+            f"{now - 300} {now} {reset} 1 1 31 0\n"
+        )
+        result = subprocess.run(
+            [str(USAGE)], text=True, env=self.env(), capture_output=True, check=True
+        )
+        self.assertIn("✻", result.stdout)
+        self.assertIn("23%", result.stdout)
+        self.assertIn("𝚇", result.stdout)
+        self.assertIn("31%", result.stdout)
+
+    def test_recent_direct_finish_allows_due_grok_refresh(self):
+        agents = self.state / "agents"
+        agents.mkdir(parents=True)
+        now = int(time.time())
+        (agents / "grok-wrapper.json").write_text(
+            json.dumps(
+                {
+                    "agent": "grok",
+                    "pid": os.getpid(),
+                    "status": "finished",
+                    "ts": now,
+                    "tmux_pane": "%99",
+                }
+            )
+        )
+        grok = self.home / ".grok"
+        grok.mkdir()
+        (grok / "auth.json").write_text(
+            json.dumps({"credential": {"key": "test", "expires_at": "2099-01-01T00:00:00Z"}})
+        )
+        reset = now + 7200
+        (self.state / "grok-usage.cache").write_text(
+            f"{now - 500} {now - 500} {reset} 1 1 31 0\n"
+        )
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        curl = fake_bin / "curl"
+        curl.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' '{\"creditUsagePercent\":44,"
+            "\"billingPeriodEnd\":\"2099-01-01T00:00:00Z\"}'\n"
+        )
+        curl.chmod(0o755)
+        env = self.env()
+        env.pop("TMUX", None)  # no working cache: the recent-finish edge is the only gate
+        env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+        result = subprocess.run(
+            [str(USAGE)], text=True, env=env, capture_output=True, check=True
+        )
+        self.assertIn("44%", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

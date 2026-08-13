@@ -212,9 +212,9 @@ each provider that currently has an open session:
 
 | Provider | Shown when | Metric | Auth |
 |----------|------------|--------|------|
-| Claude | live pid in `~/.claude/sessions/` | 5-hour window (same as Claude `/usage`) | Keychain `Claude Code-credentials` (or `~/.claude/.credentials.json`) |
-| Codex | live pid from the Codex hook | primary rate-limit window | local transcript (no credential or request) |
-| Grok | live pid in `~/.grok/active_sessions.json` | weekly credits pool (`creditUsagePercent`) | `~/.grok/auth.json` OIDC token |
+| Claude | live pid in `~/.claude/sessions/`, or a direct wrapper record | 5-hour window (same as Claude `/usage`) | Keychain `Claude Code-credentials` (or `~/.claude/.credentials.json`) |
+| Codex | live pid from the Codex hook or a direct wrapper | primary rate-limit window | local transcript or app-server (no credential or request) |
+| Grok | live pid in `~/.grok/active_sessions.json`, or a direct wrapper record | weekly credits pool (`creditUsagePercent`) | `~/.grok/auth.json` OIDC token |
 | OpenRouter | a live pi session whose model `provider` is `openrouter` | remaining prepaid credit balance (`/api/v1/credits`), to tenths of a cent | `$OPENROUTER_API_KEY` (read from the tmux env) |
 
 If only one agent is open, only that label appears. Free / API-key Claude auth
@@ -227,8 +227,9 @@ Clicking a window tab still selects it as usual. Disable with
 `set -g @agent_tabs_usage_click 'off'`.
 
 Claude, Grok, and OpenRouter network polls are timid: never on startup (startup
-delay first), only while some session is working **and** that provider has an
-open session, at most every few minutes, with independent exponential backoff.
+delay first), only while some session is working (or just finished through a
+direct wrapper) **and** that provider has an open session, at most every few
+minutes, with independent exponential backoff.
 Codex makes no poll: its hook captures an already-local reading.
 
 ## Hooks (Claude + Codex + pi)
@@ -260,6 +261,12 @@ wrapper that drives Claude Code headlessly and reports the tab itself by writing
 turn with no `Stop` event, so the hook's record would stay on `working` for as
 long as the wrapper lives. The wrapper is then responsible for removing any
 `<state_dir>/state/<sessionId>.json` left from before it took over.
+
+Direct wrapper records should include `agent` (`claude`, `codex`, `grok`, or
+`pi`), `pid`, `status`, `ts`, and preferably `tmux_pane`. A Codex wrapper can
+also publish `usage_percent`, `usage_resets_at`, `usage_window_minutes`, and
+`usage_ts`; the usage readout consumes those fields without a hook or network
+request.
 
 ### Codex CLI
 

@@ -33,6 +33,27 @@ sid="${2:-}"
 dir="$(agent_tabs_state_dir)"
 claude_sessions="$(agent_tabs_claude_sessions)"
 
+direct_anchors() {
+    local wanted=$1 f row agent pid pane
+    [ -d "$dir/agents" ] || return 0
+    for f in "$dir"/agents/*.json; do
+        [ -f "$f" ] || continue
+        read -r agent pid pane < <(awk '
+            function str(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*\"[^\"]*\"")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*\"/,"",v);sub(/\"$/,"",v);return v}return "-"}
+            function num(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*-?[0-9.]+")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*/,"",v);return v}return "-"}
+            {s=s $0} END{print str(s,"agent"),num(s,"pid"),str(s,"tmux_pane")}
+        ' "$f" 2>/dev/null)
+        [ "$agent" = "$wanted" ] || continue
+        case "$pid" in ''|-|*[!0-9]*) continue ;; esac
+        kill -0 "$pid" 2>/dev/null || continue
+        if [ "$pane" != "-" ] && [ -n "$pane" ]; then
+            printf 'PANE %s\n' "$pane"
+        else
+            printf 'PID %s\n' "$pid"
+        fi
+    done
+}
+
 # Emit one anchor line per live session of a provider: "PANE <pane_id>" when the
 # agent recorded its own tmux pane (pi/Codex hooks do), else "PID <pid>" to walk
 # the process tree. Only live sessions count — a dead session's recorded pane can
@@ -41,12 +62,14 @@ provider_anchors() {
     local f
     case "$provider" in
         claude)
+            direct_anchors claude
             [ -d "$claude_sessions" ] || return 0
             awk 'match($0, /"pid"[ ]*:[ ]*[0-9]+/) {
                      v=substr($0,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); print "PID", v
                  }' "$claude_sessions"/*.json 2>/dev/null
             ;;
         grok)
+            direct_anchors grok
             f="$HOME/.grok/active_sessions.json"
             [ -f "$f" ] || return 0
             sed -n 's/.*"pid"[ ]*:[ ]*\([0-9][0-9]*\).*/PID \1/p' "$f"

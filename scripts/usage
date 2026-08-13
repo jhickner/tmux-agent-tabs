@@ -21,9 +21,10 @@
 #     script first arms that provider's cache, so relaunching tmux makes no
 #     request at all.
 #   - at most once per POLL_INTERVAL thereafter (per provider).
-#   - ONLY while some agent session is actually working (usage climbs only
-#     then) AND that provider has an open session; otherwise the endpoint is
-#     left alone. "Working" is read for free from the tab-icon cache.
+#   - ONLY while some agent session is actually working, or in the few seconds
+#     after a direct wrapper's turn ends, AND that provider has an open session;
+#     otherwise the endpoint is left alone. "Working" is read for free from the
+#     tab-icon cache.
 #
 # Each provider cache (<state_dir>/usage.cache, grok-usage.cache) is one line:
 #   <startup_epoch> <last_fetch_epoch> <resets_epoch> <subscription?> <has_data?> <pct> <fails>
@@ -68,10 +69,38 @@ any_working() {
     awk -F'\t' '$2=="working"{f=1} END{exit f?0:1}' "$tabcache" 2>/dev/null
 }
 
+# Direct wrapper sessions (notably simple-agent) write one self-contained row
+# with the provider, wrapper pid and exact turn status. Return two booleans:
+# "open recently_finished". The short ended-turn grace lets a due network poll
+# run after the backend has accounted for a quick turn instead of sampling at
+# its start and remaining one turn behind.
+direct_provider_state() {
+    local provider=$1 pid status ts open=0 recent=0
+    [ -d "$dir/agents" ] || { printf '0 0\n'; return; }
+    while read -r pid status ts; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        kill -0 "$pid" 2>/dev/null || continue
+        open=1
+        case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+        if { [ "$status" = finished ] || [ "$status" = errored ]; } && \
+           [ "$(( now - ts ))" -ge 0 ] && \
+           [ "$(( now - ts ))" -le 5 ]; then
+            recent=1
+        fi
+    done < <(awk -v want="$provider" '
+        function str(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*\"[^\"]*\"")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*\"/,"",v);sub(/\"$/,"",v);return v}return ""}
+        function num(s,k, v){if(match(s,"\""k"\"[ ]*:[ ]*-?[0-9.]+")){v=substr(s,RSTART,RLENGTH);sub(/.*:[ ]*/,"",v);return v}return ""}
+        function emit(){if(str(s,"agent")==want) print num(s,"pid"),str(s,"status"),num(s,"ts")}
+        FNR==1 {if(started) emit(); s=""; started=1} {s=s $0} END{if(started) emit()}
+    ' "$dir"/agents/*.json 2>/dev/null)
+    printf '%s %s\n' "$open" "$recent"
+}
+
 # Open Claude Code session: a registry entry whose pid is still alive.
 # One awk across the registry, not a sed|head per file — this runs every tick.
 claude_open() {
     local pid
+    [ "${claude_direct_open:-0}" = 1 ] && return 0
     [ -d "$claude_sessions" ] || return 1
     while read -r pid; do
         [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
@@ -85,6 +114,7 @@ claude_open() {
 # No jq required — sed out "pid": N pairs (roster is tiny).
 grok_open() {
     local f pid
+    [ "${grok_direct_open:-0}" = 1 ] && return 0
     f="$HOME/.grok/active_sessions.json"
     [ -f "$f" ] || return 1
     while read -r pid; do
@@ -466,7 +496,7 @@ fetch_openrouter() {
 # Refresh one provider. $1=name (claude|grok), $2=cache path, $3=lock path.
 # Uses open-session check already done by caller (only called when open).
 refresh_provider() {
-    local name=$1 cache=$2 lock=$3
+    local name=$1 cache=$2 lock=$3 recently_finished=${4:-0}
     local first_run=0 due=0 eff b
 
     read_cache "$cache"
@@ -480,8 +510,10 @@ refresh_provider() {
         due=1
     fi
 
-    # first_run always arms the cache; real/poll fetches need due + any_working.
-    if { [ "$first_run" = 1 ] || { [ "$due" = 1 ] && any_working; }; } \
+    # first_run always arms the cache; real polls need due plus active work or a
+    # direct wrapper whose turn just ended.
+    if { [ "$first_run" = 1 ] || { [ "$due" = 1 ] && \
+         { [ "$recently_finished" = 1 ] || any_working; }; }; } \
        && mkdir "$lock" 2>/dev/null; then
         trap 'rmdir "'"$lock"'" 2>/dev/null' EXIT
 
@@ -589,6 +621,8 @@ have_claude=0
 have_codex=0
 have_grok=0
 have_openrouter=0
+read -r claude_direct_open claude_recent_finished < <(direct_provider_state claude)
+read -r grok_direct_open grok_recent_finished < <(direct_provider_state grok)
 claude_open && have_claude=1
 codex_open && have_codex=1
 grok_open && have_grok=1
@@ -597,8 +631,8 @@ openrouter_open && have_openrouter=1
 # Nothing open → stay silent (no network, no output).
 [ "$have_claude" = 1 ] || [ "$have_codex" = 1 ] || [ "$have_grok" = 1 ] || [ "$have_openrouter" = 1 ] || exit 0
 
-[ "$have_claude" = 1 ] && refresh_provider claude "$claude_cache" "$claude_lock"
-[ "$have_grok" = 1 ] && refresh_provider grok "$grok_cache" "$grok_lock"
+[ "$have_claude" = 1 ] && refresh_provider claude "$claude_cache" "$claude_lock" "$claude_recent_finished"
+[ "$have_grok" = 1 ] && refresh_provider grok "$grok_cache" "$grok_lock" "$grok_recent_finished"
 [ "$have_openrouter" = 1 ] && refresh_openrouter "$or_cache" "$or_lock"
 
 parts=()
