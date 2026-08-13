@@ -295,11 +295,14 @@ fetch_claude() {
           printf \"%s %s\", (p==\"\"?\"-1\":p), (r==\"\"?\"0\":r) }")
 }
 
-# ---- Grok fetch: weekly credits via cli-chat-proxy billing -----------------
+# ---- Grok fetch: subscription usage via cli-chat-proxy billing -------------
 # Sets: got (pct or -1), resets_epoch, subbed, fetched.
 # ?format=credits returns the shared weekly SuperGrok-style pool (percent +
 # period end). Prefer GrokBuild productUsage when present; fall back to
 # creditUsagePercent. Reset time is billingPeriodEnd (same as currentPeriod.end).
+# Unified-billing accounts get no percent from ?format=credits, so on a miss we
+# fall back to plain /v1/billing, which carries monthlyLimit + used (→ percent
+# used) and a monthly billingPeriodEnd.
 fetch_grok() {
     got=-1
     fetched=0
@@ -383,6 +386,39 @@ fetch_grok() {
           pi=int(p+0.5); if(pi<0)pi=0; if(pi>100)pi=100;
           printf \"%s %s\", pi, (r==\"\"?\"0\":r)
         }")
+    # Unified-billing fallback: ?format=credits gave no percent (got<0). Plain
+    # /v1/billing carries monthlyLimit + used → percent used; billingPeriodEnd
+    # → resets. [^}]* bridges the nested {"val":N} object (literal { in an awk
+    # ERE is best avoided). Top-level "used" is lowercase; history's *Used keys
+    # are capitalized, so /"used"/ won't match them.
+    if awk -v p="$got" 'BEGIN{exit !(p+0<0)}'; then
+        cfg=$(mktemp "${TMPDIR:-/tmp}/gusage-XXXXXX")
+        chmod 600 "$cfg"
+        {
+            printf 'url = "https://cli-chat-proxy.grok.com/v1/billing"\n'
+            printf 'header = "Authorization: Bearer %s"\n' "$token"
+            printf 'header = "Accept: application/json"\n'
+        } > "$cfg"
+        resp=$(curl -sS --max-time 10 -K "$cfg" 2>/dev/null)
+        rm -f "$cfg"
+        read -r got resets_epoch _rest < <(printf '%s' "$resp" | tr '\n' ' ' | awk "
+            $iso_to_epoch_awk
+            {
+              s=\$0; lim=\"\"; used=\"\"; r=0;
+              if (match(s, /\"monthlyLimit\"[^}]*\"val\"[ ]*:[ ]*[0-9.]+/)) {
+                v=substr(s,RSTART,RLENGTH); sub(/.*\"val\"[ ]*:[ ]*/,\"\",v); lim=v;
+              }
+              if (match(s, /\"used\"[^}]*\"val\"[ ]*:[ ]*[0-9.]+/)) {
+                v=substr(s,RSTART,RLENGTH); sub(/.*\"val\"[ ]*:[ ]*/,\"\",v); used=v;
+              }
+              if (match(s, /\"billingPeriodEnd\"[ ]*:[ ]*\"[^\"]*\"/)) {
+                v=substr(s,RSTART,RLENGTH); sub(/.*\"billingPeriodEnd\"[ ]*:[ ]*\"/,\"\",v); sub(/\".*/,\"\",v); r=iso(v);
+              }
+              if (lim==\"\" || lim+0<=0) { printf \"-1 %s\", (r==\"\"?\"0\":r); next }
+              pct=(used+0)/(lim+0)*100; pi=int(pct+0.5); if(pi<0)pi=0; if(pi>100)pi=100;
+              printf \"%s %s\", pi, (r==\"\"?\"0\":r)
+            }")
+    fi
 }
 
 # ---- OpenRouter fetch: prepaid credits balance ---------------------------
