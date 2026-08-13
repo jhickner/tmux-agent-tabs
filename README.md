@@ -254,6 +254,13 @@ checkout):
 Stdlib only; always exits 0 so it never disrupts a turn. Writes
 `<state_dir>/state/<sessionId>.json`.
 
+`AGENT_TABS_WRAPPED=1` in the CLI's environment silences the hook. Set it from a
+wrapper that drives Claude Code headlessly and reports the tab itself by writing
+`<state_dir>/agents/<pid>.json` (`simple-agent` does): the SDK's interrupt ends a
+turn with no `Stop` event, so the hook's record would stay on `working` for as
+long as the wrapper lives. The wrapper is then responsible for removing any
+`<state_dir>/state/<sessionId>.json` left from before it took over.
+
 ### Codex CLI
 
 Merge these entries into `~/.codex/hooks.json`, changing the checkout path if

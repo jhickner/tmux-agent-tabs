@@ -60,6 +60,15 @@ def derive_status(evt):
 
 
 def main():
+    # A wrapper driving the CLI headlessly reports the tab itself and owns the
+    # row (see the agents/ records tab-icon reads). Ours would be a second row
+    # for the same window, and a worse one: interrupting a turn through the SDK
+    # fires no Stop, so it would sit on "working" for as long as the wrapper
+    # lives. The wrapper is responsible for clearing any record we left behind
+    # for a session id it later resumes.
+    if os.environ.get("AGENT_TABS_WRAPPED"):
+        return
+
     try:
         evt = json.load(sys.stdin)
     except Exception:
