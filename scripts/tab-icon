@@ -247,7 +247,28 @@ if [ "$1" = "--refresh" ]; then
     # looked at it) can never be swept — no window resolves it. Reap by age at
     # startup and once an hour after that; a day is far past any useful "you
     # haven't seen this yet".
-    reap() { find "$dir/agents" -name 'cmd-*.json' -mmin +1440 -delete 2>/dev/null; }
+    #
+    # Every other record is reaped the moment its writer is gone. The join
+    # already ignores a record with a dead pid, so this is not about the icon —
+    # it is about the file. A record names a pane outright and is keyed only by
+    # pid, so once the pid is recycled (hours, on a busy box) the record wakes
+    # back up on whatever unrelated process inherited the number and paints its
+    # pane's tab. recycled() in the awk catches that per tick; deleting the file
+    # is what stops it accumulating dozens of landmines in the first place.
+    reap() {
+        find "$dir/agents" -name 'cmd-*.json' -mmin +1440 -delete 2>/dev/null
+        for f in "$dir/agents"/*.json; do
+            [ -f "$f" ] || continue
+            case "${f##*/}" in cmd-*) continue ;; esac   # sticky: age rule above owns these
+            p=${f##*/}; p=${p%.json}
+            # <pid>.json is the common shape; anything else (codex-<uuid>.json)
+            # carries the pid in the record.
+            case "$p" in ''|*[!0-9]*)
+                p=$(sed -n 's/.*"pid"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p' "$f" 2>/dev/null) ;;
+            esac
+            [ -n "$p" ] && kill -0 "$p" 2>/dev/null || rm -f "$f" 2>/dev/null
+        done
+    }
     reap
 
     fail=0 ticks=0
@@ -290,7 +311,12 @@ if [ "$1" = "--refresh" ]; then
         {
             echo "$now"
             {
-                ps -eo pid=,ppid= | sed 's/^/P /'
+                # etime (elapsed, [[dd-]hh:]mm:ss) turns into a start time in the
+                # awk. A record identifies its writer by pid alone, and pids on a
+                # busy box recycle through the whole space in hours — the start
+                # time is what tells "our agent" apart from an unrelated process
+                # that inherited its number.
+                ps -eo pid=,ppid=,etime= | sed 's/^/P /'
                 # Session-scoped: only panes in this tmux session can anchor a tab.
                 agent_tabs_tmux list-panes -s -t "$tmux_sid" -F 'W #{pane_pid} #{window_id} #{pane_id}'
                 # One record line per file; see emit_json for why this is not a
@@ -387,6 +413,31 @@ if [ "$1" = "--refresh" ]; then
             } | awk -v now_ms="${now}000" -v bells="$bells" -v sweep="$sweep" '
                 function str(s, key,   v){ if(match(s, "\"" key "\"[ ]*:[ ]*\"[^\"]*\"")){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*"/,"",v); sub(/"$/,"",v); return v } return "" }
                 function num(s, key,   v){ if(match(s, "\"" key "\"[ ]*:[ ]*-?[0-9.]+")){ v=substr(s,RSTART,RLENGTH); sub(/.*:[ ]*/,"",v); return v } return "" }
+                # ps etime -> seconds. Fields are [[dd-]hh:]mm:ss.
+                function etimes(e,   d,n,a){
+                    d=0;
+                    if(index(e,"-")){ d=substr(e,1,index(e,"-")-1)+0; e=substr(e,index(e,"-")+1) }
+                    n=split(e,a,":");
+                    if(n==3) return d*86400 + a[1]*3600 + a[2]*60 + a[3];
+                    if(n==2) return d*86400 + a[1]*60 + a[2];
+                    return d*86400 + a[1];
+                }
+                # A record was written by its pid, so the writing process cannot
+                # have started after the write: a later start means the number was
+                # recycled and the record belongs to a process that is long gone.
+                # Believing one is worse than losing it — a direct record names its
+                # pane outright, so a recycled pid repaints an unrelated tab with a
+                # days-old status, and the working->finished edge it fakes on the
+                # way out lights the unread dot on that tab and chimes.
+                #
+                # SLACK covers the one-second truncation in etime (pstart lands up to a
+                # second late) plus the gap between our `now` and the ps call.
+                # No write time at all (records from before writers stamped ts) is
+                # unverifiable, and treated as recycled for the same reason.
+                function recycled(pid,ts){
+                    if(ts=="") return 1;
+                    return (pstart[pid]!="" && pstart[pid]+0 > ts+0 + SLACK);
+                }
                 # display_status(): the hook refines the registry — it can raise a
                 # fresher attention state (?/e), but it cannot call a session idle
                 # while the registry still says busy. Mirrors monitor.c so the icon
@@ -431,8 +482,8 @@ if [ "$1" = "--refresh" ]; then
                 }
                 BEGIN{ ord["needs-permission"]=3; ord["errored"]=2; ord["working"]=1;
                        ord["running"]=1; ord["finished"]=0;
-                       nc=0; STALE=86400000 }   # STALE: 24h in ms, matches monitor.c
-                $1=="P"{ parent[$2]=$3; next }
+                       nc=0; STALE=86400000; SLACK=2 }   # STALE: 24h in ms, matches monitor.c
+                $1=="P"{ parent[$2]=$3; pstart[$2]=now_ms/1000 - etimes($4); next }
                 $1=="W"{ panewin[$2]=$3; paneidwin[$4]=$3; next }
                 # Skip "none": recording it would make an agent that appears and
                 # finishes inside one tick look like a working->finished edge.
@@ -458,6 +509,15 @@ if [ "$1" = "--refresh" ]; then
                          # entry whose pid is still running (present in the ps
                          # snapshot), else the window loses its anchor and blanks.
                          alive=(rpid!="" && (rpid in parent));
+                         # The same recycled-pid trap as the direct records below,
+                         # in the one place it can still anchor a tab: the pid-tree
+                         # walk in END. Registry stamps are ms, so scale them.
+                         # Dropping the pid rather than the entry keeps it in the
+                         # frontend/worker merge exactly as a dead pid already is;
+                         # it just can no longer claim a window. An entry with no
+                         # stamps at all is unverifiable and keeps its pid — the
+                         # walk is the only anchor a Claude frontend has.
+                         if(alive && any>0 && recycled(rpid, any/1000)){ alive=0; rpid="" }
                          if(any>0 && now_ms+0-any > STALE && !alive) next;
                          n=++nc; idx[sid]=n;
                          c_pid[n]=rpid; c_bg[n]=(kind=="bg");
@@ -481,7 +541,12 @@ if [ "$1" = "--refresh" ]; then
                          # lists it for deletion the tick you visit the window.
                          sk=(num(l,"sticky")+0>0);
                          if(pid=="") next;
-                         if(!sk && !(pid in parent)){
+                         ts=num(l,"ts");
+                         # Sticky records outlive their pid by design (see below),
+                         # so they are exempt from the liveness join. Everything
+                         # else must still be running AND still be the process that
+                         # wrote the record — see recycled().
+                         if(!sk && (!(pid in parent) || recycled(pid,ts))){
                              # A command record whose writer died without
                              # handing it over (SIGKILL, a closed pane): the tab
                              # already clears itself here, this just keeps the
@@ -489,7 +554,6 @@ if [ "$1" = "--refresh" ]; then
                              if(str(l,"agent")=="cmd") print pid >> sweep;
                              next
                          }
-                         ts=num(l,"ts"); tms=(ts==""?0:ts*1000);
                          # A live direct agent remains valid even if it has been
                          # idle for more than a day. Dead records are discarded
                          # above immediately, rather than lighting a stale pane.
